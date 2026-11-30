@@ -14,6 +14,7 @@
 use super::{
     Mapping, MappingKind,
     names::{self, NameClass, NameVerdict},
+    relative_to,
     scan::{self, EntryKind, MappingScan},
 };
 use crate::ext4::format::{EXT4_EXTENTS_FL, Ext4Inode, S_IFREG};
@@ -1662,19 +1663,6 @@ fn kind_name(kind: EntryKind) -> &'static str {
     }
 }
 
-/// `path` relative to `prefix` (a mapping's repo-relative root), without
-/// a leading separator; `None` when `path` is outside.
-fn relative_to<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
-    if prefix.is_empty() {
-        return Some(path);
-    }
-    let rest = path.strip_prefix(prefix)?;
-    if rest.is_empty() {
-        return Some("");
-    }
-    rest.strip_prefix('/')
-}
-
 /// Whether `path` lies under one of the mappings (or is a mapping's own
 /// repo-relative root).
 fn covered_by(mappings: &[&Mapping], path: &str) -> bool {
@@ -1891,43 +1879,7 @@ mod tests {
     use crate::ext4::PosixMetadata;
     use crate::ext4::format::{BLOCK_SIZE, EXT4_ROOT_INO};
     use crate::host::git::Repo;
-
-    /// A minimal committed repository holding `files`, or `None` (with a
-    /// note) when git is missing, unless `EXT4KIT_REQUIRE_GIT` is set —
-    /// the same skip pattern as the integration tests. `core.autocrlf` is
-    /// pinned so blob contents are byte-deterministic.
-    fn repo_fixture(files: &[(&str, &str)]) -> Option<(tempfile::TempDir, Repo)> {
-        if !crate::host::git::git_available() {
-            if std::env::var_os("EXT4KIT_REQUIRE_GIT").is_some() {
-                panic!("EXT4KIT_REQUIRE_GIT is set but git was not found");
-            }
-            eprintln!("note: git not found; skipping git-backed unit tests");
-            return None;
-        }
-        let directory = tempfile::tempdir().expect("a fresh temp directory");
-        let repo = Repo::at(directory.path());
-        let succeeds = |args: &[&str]| {
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(&repo.root)
-                .args(args)
-                .output()
-                .expect("git runs")
-                .status
-                .success()
-        };
-        assert!(succeeds(&["init", "--quiet"]));
-        assert!(succeeds(&["config", "user.email", "t@example.com"]));
-        assert!(succeeds(&["config", "user.name", "T"]));
-        assert!(succeeds(&["config", "commit.gpgsign", "false"]));
-        assert!(succeeds(&["config", "core.autocrlf", "false"]));
-        for (name, content) in files {
-            std::fs::write(directory.path().join(name), content).unwrap();
-        }
-        assert!(succeeds(&["add", "-A"]));
-        assert!(succeeds(&["commit", "--quiet", "-m", "init"]));
-        Some((directory, repo))
-    }
+    use crate::host::git::test_support::repo_fixture;
 
     /// The notes a counters set would emit now.
     fn flushed(counters: &mut NoteCounters) -> Vec<String> {

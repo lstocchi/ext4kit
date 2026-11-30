@@ -9,6 +9,7 @@
 //! snapshot plan's threat model.
 
 pub mod commit;
+pub mod create;
 pub mod names;
 pub mod scan;
 pub mod sidecar;
@@ -86,11 +87,35 @@ pub fn normalize_host_path(path: &Path) -> String {
     text
 }
 
+/// `path` relative to `prefix`, without a leading separator; `None` when
+/// `path` is outside. Slash-separated paths only, whatever they mean to
+/// the caller: repo-relative git paths (`commit`), image targets and
+/// mapping roots (`create`).
+fn relative_to<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return Some(path);
+    }
+    let rest = path.strip_prefix(prefix)?;
+    if rest.is_empty() {
+        return Some("");
+    }
+    rest.strip_prefix('/')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(windows)]
     use std::path::PathBuf;
+
+    #[test]
+    fn relative_to_compares_whole_path_components() {
+        assert_eq!(relative_to("/opt", ""), Some("/opt"));
+        assert_eq!(relative_to("/opt", "/opt"), Some(""));
+        assert_eq!(relative_to("/opt/sub", "/opt"), Some("sub"));
+        assert_eq!(relative_to("/optx", "/opt"), None);
+        assert_eq!(relative_to("/opt", "/opt/sub"), None);
+    }
 
     #[test]
     fn repo_paths_prepend_the_mapping_prefix() {
