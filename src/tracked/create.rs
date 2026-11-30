@@ -1,12 +1,15 @@
 //! The create-time orchestration of folder tracking: the checks that run
 //! before the output is truncated (old-image gates, overlap, repository
-//! discovery, the dirty check, the label) and the retirement of an old
-//! image's tracking. The CLI parses flags and calls in; notes and warnings
+//! discovery, the dirty check, the label), the retirement of an old
+//! image's tracking, and the base refs and sidecar written once the
+//! image exists. The CLI parses flags and calls in; notes and warnings
 //! keep going to stdout/stderr from here.
 
 use super::{
-    Mapping, MappingKind, normalize_host_path, relative_to,
-    sidecar::{self, Sidecar},
+    Mapping, MappingKind,
+    commit::{self, BaseOptions},
+    normalize_host_path, relative_to,
+    sidecar::{self, RepoRecord, Sidecar},
 };
 use crate::ext4::reader::ImageReader;
 use crate::host::git::{self, Repo};
@@ -14,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    time::{Instant, UNIX_EPOCH},
 };
 
 /// One `--add` source whose imported content may be tracked, already
@@ -536,6 +539,116 @@ pub fn retire_old_tracking(output: &Path, old: Option<&OldTracking>) -> Result<(
         )
     })?;
     Ok(())
+}
+
+/// Steps 6 and 7: the base refs (one commit per repository, parented on
+/// HEAD) and the sidecar. A failure here leaves the image valid, so it
+/// is reported, partial refs are removed, and the create still succeeds.
+pub fn finish_tracking(
+    output: &Path,
+    uuid: [u8; 16],
+    prepared: &TrackingPrepared,
+    image_size_mib: usize,
+    flags: &TrackingFlags,
+) {
+    let started = Instant::now();
+    let options = BaseOptions {
+        label: prepared.label.clone(),
+        include_ignored: prepared.include_ignored,
+        // The image is the only source of the bytes, so it bounds them:
+        // a sparse or crafted file cannot make the run stream more than
+        // an image's worth of data.
+        max_blob_bytes: 100 * 1024 * 1024,
+        max_total_bytes: image_size_mib as u64 * 1024 * 1024,
+        unix_time: std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0),
+    };
+    let result = commit::write_base_refs(output, &prepared.mappings, &options);
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // write_base_refs removes the refs it created before failing,
+            // so there is nothing left to clean up here.
+            eprintln!(
+                "warning: folder tracking is unavailable for {}: {error:#}",
+                output.display()
+            );
+            return;
+        }
+    };
+    // Announcing the baseline waits for the sidecar: it is the sidecar
+    // that publishes the refs, so a failed write must not leave the user
+    // reading about a baseline that is then removed again.
+    let baseline_elapsed = started.elapsed();
+    let mut records: Vec<RepoRecord> = Vec::new();
+    let mut by_root: Vec<(String, String)> = Vec::new();
+    for base in &outcome.repos {
+        by_root.push((base.root.clone(), base.base_commit.clone()));
+    }
+    for repo in &prepared.repos {
+        // Both lists derive from the same mappings, so a missing base is
+        // a write_base_refs bug. An empty base_commit in the sidecar
+        // would be worse than failing: the snapshot layer would treat it
+        // as a ref it can restore.
+        let base_commit = by_root
+            .iter()
+            .find(|(root, _)| root == &repo.root)
+            .map(|(_, sha)| sha.clone())
+            .expect("every prepared repository has a base commit");
+        records.push(RepoRecord {
+            root: repo.root.clone(),
+            base_commit,
+            dirty_at_create: repo.dirty_at_create,
+        });
+    }
+    let sidecar = Sidecar {
+        tool: format!("ext4kit {}", env!("CARGO_PKG_VERSION")),
+        created_unix: options.unix_time,
+        image_uuid: sidecar::uuid_hex(&uuid),
+        label: prepared.label.clone(),
+        include_ignored: prepared.include_ignored,
+        mappings: prepared.mappings.clone(),
+        repos: records,
+    };
+    if let Err(error) = sidecar.write(output) {
+        eprintln!(
+            "warning: folder tracking is unavailable for {}: {error:#}",
+            output.display()
+        );
+        // Remove the refs this run created, by SHA: a foreign ref that
+        // happens to carry the same label must survive our failure. Each
+        // repository gets only its own pair: update-ref transactions are
+        // atomic, and one that names the same ref twice, or another
+        // repository's SHA, fails as a whole and deletes nothing.
+        let reference = format!("refs/ext4kit/{}/base", prepared.label);
+        for base in &outcome.repos {
+            let owned = [(reference.clone(), base.base_commit.clone())];
+            if let Err(error) = Repo::at(&base.root).delete_refs_exact(&owned) {
+                eprintln!(
+                    "warning: cannot remove {reference} in {}: {error:#}",
+                    base.root
+                );
+            }
+        }
+        return;
+    }
+    if flags.verbose {
+        eprintln!(
+            "tracking baseline written in {:.1}s",
+            baseline_elapsed.as_secs_f32()
+        );
+    }
+    for note in &outcome.notes {
+        eprintln!("note: {note}");
+    }
+    for base in &outcome.repos {
+        println!(
+            "tracking baseline: refs/ext4kit/{}/base -> {} in {}",
+            prepared.label, base.base_commit, base.root
+        );
+    }
 }
 
 #[cfg(test)]
