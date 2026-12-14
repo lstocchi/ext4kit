@@ -16,6 +16,7 @@ pub mod refs;
 pub mod scan;
 pub mod sidecar;
 pub mod snapshot;
+pub mod sync;
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};

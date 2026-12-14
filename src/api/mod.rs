@@ -8,8 +8,9 @@
 //!
 //! [`create`] writes an image and records its tracking baseline;
 //! [`snapshot`] and [`plan_snapshot`] append to the tracking chain or plan
-//! it; [`image_state`] and [`tracking_info`] inspect an image without
-//! changing it.
+//! it; [`capture_working_tree`] turns a host checkout into a commit and
+//! [`rebase`] restarts the chain from it; [`image_state`] and
+//! [`tracking_info`] inspect an image without changing it.
 //!
 //! [`Events`], [`Phase`] and [`Warning`] are defined in
 //! [`crate::tracked::events`], so the tracked layer that discovers the
@@ -20,8 +21,9 @@
 pub mod create;
 pub mod inspect;
 pub mod snapshot;
+pub mod sync;
 
-pub use crate::error::{Error, Gate, LeftoverRef, UuidMismatch};
+pub use crate::error::{Error, Gate, LeftoverRef, RebaseRefusal, UuidMismatch};
 pub use crate::ext4::reader::ImageState;
 pub use crate::tracked::commit::BudgetExceeded;
 pub use crate::tracked::events::{Events, Phase, Warning};
@@ -35,4 +37,8 @@ pub use snapshot::{
     DEFAULT_MAX_BLOB_BYTES, PlannedChanges, PublishGate, RepoChanges, RepoFailure, RepoOutcome,
     RepoPhases, RepoPlan, RepoReport, ReviewCommand, ReviewLine, SnapshotOptions, SnapshotPlan,
     SnapshotReport, plan_snapshot, report_path, snapshot,
+};
+pub use sync::{
+    CaptureOptions, ChangeKind, ChangedPath, RebaseFailure, RebaseOptions, RebaseOutcome,
+    RebaseReport, RebaseTarget, RepoRebase, Wip, capture_working_tree, rebase,
 };

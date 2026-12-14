@@ -493,7 +493,7 @@ impl Budget {
     /// naming the largest contributors. A failed reservation charges
     /// nothing and is not recorded as a contributor; the error names it
     /// alongside the recorded ones because it is what tipped the run over.
-    fn reserve(&mut self, path: &str, size: u64) -> Result<()> {
+    pub(crate) fn reserve(&mut self, path: &str, size: u64) -> Result<()> {
         if size > self.remaining {
             let mut largest = self.largest.clone();
             insert_largest(&mut largest, path, size);

@@ -7,7 +7,11 @@
 //!
 //! The module is deliberately a leaf: the filesystem, tracked and API
 //! layers all use [`Error`] and [`Gate`], so it may not depend on them.
+//! The one import is the plain [`BudgetExceeded`] data type, reused so a
+//! wrapper that already handles a snapshot's budget handles a capture's
+//! the same way; it pulls in no layer of its own.
 
+use crate::tracked::commit::BudgetExceeded;
 use std::{fmt, io, path::PathBuf};
 
 /// Why a snapshot must not be published.
@@ -103,6 +107,66 @@ pub struct LeftoverRef {
     pub sha: String,
 }
 
+/// Why a rebase was refused before any ref moved.
+///
+/// A rebase retires the old base and head, so every condition that makes
+/// the requested state unusable is checked up front, for all repositories,
+/// rather than leaving some of them rebased.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RebaseRefusal {
+    /// The sidecar belongs to a different label than the one requested.
+    LabelMismatch {
+        /// The label the sidecar records.
+        sidecar: String,
+        /// The label the caller asked to rebase.
+        requested: String,
+    },
+    /// A requested repository is not one the sidecar tracks.
+    UnknownRoot(String),
+    /// The baseline included gitignored paths, which a working-tree
+    /// capture can never reproduce.
+    IncludeIgnored,
+    /// A requested new base does not exist, is not a commit, or is not a
+    /// captured working tree (it has more than one parent).
+    BadBase {
+        /// The repository the base was requested in.
+        root: String,
+        /// The commit the caller named.
+        commit: String,
+        /// What makes it unusable.
+        reason: String,
+    },
+}
+
+impl fmt::Display for RebaseRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LabelMismatch { sidecar, requested } => write!(
+                formatter,
+                "the sidecar records label {sidecar} but the rebase was asked for {requested}"
+            ),
+            Self::UnknownRoot(root) => {
+                write!(
+                    formatter,
+                    "the repository {root} is not tracked by this image"
+                )
+            }
+            Self::IncludeIgnored => write!(
+                formatter,
+                "the baseline includes ignored files, which a working-tree capture never does"
+            ),
+            Self::BadBase {
+                root,
+                commit,
+                reason,
+            } => write!(
+                formatter,
+                "the new base {commit} in {root} is not usable: {reason}"
+            ),
+        }
+    }
+}
+
 /// Everything a library entry point can refuse, classify or fail with.
 ///
 /// The variants are exhaustive on purpose: a wrapper's `match` must fail
@@ -151,6 +215,14 @@ pub enum Error {
     /// retired.
     #[error("tracking refused: {0}")]
     TrackingRefused(String),
+    /// A rebase refused before any ref moved; the reason is typed so a
+    /// wrapper can react without matching text.
+    #[error("refusing to rebase: {0}")]
+    RebaseRefused(RebaseRefusal),
+    /// A working-tree capture went over its `max_total_bytes` limit, so no
+    /// commit was written. `largest()` names the biggest contributors.
+    #[error("the working-tree capture exceeds its byte budget")]
+    BudgetExceeded(#[source] BudgetExceeded),
     /// Tracking failed after the image was written. `leftover_refs` is
     /// empty when the cleanup could remove every ref this run created.
     /// `image_removed` says whether the image just written was removed;
@@ -288,6 +360,14 @@ mod tests {
             "does not match the tracking sidecar",
         );
         assert_cause_once(Error::TrackingRefused("label CAUSE".to_owned()), "CAUSE");
+        assert_cause_once(
+            Error::RebaseRefused(RebaseRefusal::BadBase {
+                root: "C:/src".to_owned(),
+                commit: "abc".to_owned(),
+                reason: "CAUSE".to_owned(),
+            }),
+            "CAUSE",
+        );
         assert_cause_once(
             Error::TrackingFailed {
                 leftover_refs: Vec::new(),
