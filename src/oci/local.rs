@@ -32,6 +32,12 @@ impl fmt::Display for Engine {
 }
 
 /// An image found in a local engine, inspected once.
+///
+/// The client that inspected it is kept so import talks to the same daemon
+/// at the same endpoint; reconnecting could pick a different one (for
+/// example after `DOCKER_HOST` comes back up) or a different image behind
+/// the same tag. Both steps share one runtime, so the client never leaves
+/// the runtime it was built for.
 pub struct LocalImage {
     docker: Docker,
     engine: Engine,
@@ -112,8 +118,8 @@ impl LocalImage {
 
     /// Exports the image's root filesystem through a temporary, never-started
     /// container and applies it.  The container is removed afterwards, also
-    /// when extraction fails.  Blocks on `runtime`, so it must not be called
-    /// from an async context.
+    /// when extraction fails or panics.  Blocks on `runtime`, so it must not
+    /// be called from an async context.
     pub fn import(&self, builder: &mut Ext4ImageBuilder, runtime: &Handle) -> Result<()> {
         let container = runtime
             .block_on(self.docker.create_container(
@@ -129,6 +135,18 @@ impl LocalImage {
             .with_context(|| format!("cannot create temporary container for {:?}", self.name))?;
         let id = container.id;
 
+        // A panic in the builder or the tar reader unwinds through this
+        // function and becomes an error at the OCI worker, so the process
+        // survives; the container must not survive with it. The removal is
+        // best effort and must neither wait on a silent engine nor raise a
+        // second panic while the first is unwinding.
+        let mut cleanup = CleanupOnDrop::new(|| {
+            let removal = self.docker.remove_container(
+                &id,
+                Some(RemoveContainerOptionsBuilder::new().force(true).build()),
+            );
+            let _ = block_on_within(runtime, CLEANUP_TIMEOUT, removal);
+        });
         let extraction = self.export_and_apply(builder, runtime, &id);
         let removal = runtime
             .block_on(self.docker.remove_container(
@@ -136,6 +154,7 @@ impl LocalImage {
                 Some(RemoveContainerOptionsBuilder::new().force(true).build()),
             ))
             .with_context(|| format!("cannot remove temporary {} container {id}", self.engine));
+        cleanup.disarm();
 
         match (extraction, removal) {
             (Ok(()), removal) => removal,
@@ -236,4 +255,120 @@ fn connect_endpoint(endpoint: &str) -> Result<Docker> {
         bail!("unsupported endpoint scheme");
     }
     Docker::connect_with_named_pipe(path, 120, API_DEFAULT_VERSION).map_err(Into::into)
+}
+
+/// How long the panic-time container removal may take before it is
+/// abandoned. A live engine answers in milliseconds; a silent one must not
+/// hold a create that is already failing.
+const CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Blocks on `future` on `runtime` for at most `limit`, returning `None`
+/// when it did not finish in time.
+///
+/// The timer is created inside `block_on`: `tokio::time::timeout` registers
+/// it with the current runtime as soon as it is called, and the thread that
+/// runs this cleanup has no runtime context outside `block_on`, so calling
+/// it as an argument would panic instead of removing the container.
+fn block_on_within<F: std::future::Future>(
+    runtime: &Handle,
+    limit: std::time::Duration,
+    future: F,
+) -> Option<F::Output> {
+    runtime
+        .block_on(async move { tokio::time::timeout(limit, future).await })
+        .ok()
+}
+
+/// Runs `cleanup` when dropped unless it was disarmed first.
+///
+/// The local import unwinds through a job that turns panics into errors, so
+/// a temporary container created before the panic would otherwise outlive
+/// the failed run. A panic from the cleanup itself is contained: raising it
+/// while the import's own panic unwinds would abort the process.
+struct CleanupOnDrop<F: FnMut()> {
+    cleanup: Option<F>,
+}
+
+impl<F: FnMut()> CleanupOnDrop<F> {
+    fn new(cleanup: F) -> Self {
+        Self {
+            cleanup: Some(cleanup),
+        }
+    }
+
+    /// Keeps the cleanup from running: the normal path already did it.
+    fn disarm(&mut self) {
+        self.cleanup = None;
+    }
+}
+
+impl<F: FnMut()> Drop for CleanupOnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = &mut self.cleanup {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cleanup));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CleanupOnDrop, block_on_within};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    #[test]
+    fn a_time_limited_wait_works_from_a_thread_without_a_runtime_context() {
+        // The import's cleanup runs on the OCI worker thread, which holds a
+        // runtime but is not inside it; a timer built outside `block_on`
+        // panics there, and the guard would silently skip the removal.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        assert_eq!(
+            block_on_within(handle, Duration::from_secs(10), async { 7 }),
+            Some(7)
+        );
+        assert_eq!(
+            block_on_within(
+                handle,
+                Duration::from_millis(10),
+                std::future::pending::<()>()
+            ),
+            None,
+            "a future that never finishes is abandoned at the limit"
+        );
+    }
+
+    #[test]
+    fn cleanup_runs_on_unwind_and_not_after_disarm() {
+        let calls = Cell::new(0);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _cleanup = CleanupOnDrop::new(|| calls.set(calls.get() + 1));
+            panic!("import failed");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(calls.get(), 1);
+
+        let mut cleanup = CleanupOnDrop::new(|| calls.set(calls.get() + 1));
+        cleanup.disarm();
+        drop(cleanup);
+        assert_eq!(calls.get(), 1, "a disarmed cleanup must not run");
+    }
+
+    #[test]
+    fn a_panicking_cleanup_is_contained() {
+        // Inside the import this runs while the import's panic unwinds, and
+        // a second panic there would abort the process.
+        let after = Cell::new(false);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let cleanup = CleanupOnDrop::new(|| panic!("cleanup failed"));
+            drop(cleanup);
+            after.set(true);
+        }));
+        assert!(result.is_ok(), "the guard must contain a panicking cleanup");
+        assert!(after.get(), "dropping the guard must return");
+    }
 }

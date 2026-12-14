@@ -22,6 +22,12 @@ use tokio_util::io::{StreamReader, SyncIoBridge};
 /// A registry image whose manifest and config were fetched once and whose
 /// reference is pinned to the manifest digest, so layers cannot drift from
 /// the manifest used for sizing.
+///
+/// The resolution client is kept for the whole run. `pull_blob_stream`
+/// only sends the pull token stored in it, so a fresh client would have to
+/// authenticate again during import — after the old image was retired,
+/// where a network failure must change nothing. Both steps share one
+/// runtime, so the client never leaves the runtime it was built for.
 pub struct RemoteImage {
     client: Client,
     reference: Reference,

@@ -19,6 +19,148 @@ use tar::{Archive, EntryType};
 pub const OCI_SIZE_MULTIPLIER: u64 = 3;
 pub const IMAGE_SIZE_BUFFER_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Why an [`OciWorker`] job produced no value.
+#[derive(Debug)]
+pub(crate) enum RunError {
+    /// The runtime could not start (or its thread could not be spawned), a
+    /// local resource failure rather than an image or network one.
+    Runtime(std::io::Error),
+    /// The OCI work failed or panicked.
+    Work(anyhow::Error),
+}
+
+type OciJob = Box<dyn FnOnce(&tokio::runtime::Runtime) + Send>;
+
+/// The one OCI thread and runtime of a create run.
+///
+/// The OCI crates are asynchronous while the library's entry points are
+/// synchronous. Creating a runtime, or blocking on one, panics when the
+/// caller already sits inside another runtime's async context — exactly how
+/// an embedder with its own runtime calls the library. The worker starts a
+/// plain thread with no ambient runtime, so the runtime built there is
+/// always legal, and it stays up for the whole run: resolution and import
+/// share it and the clients built on it, so no client or connection pool
+/// outlives its runtime.
+///
+/// The caller must start the worker before anything destructive (retiring
+/// the old image, creating the new file), so a runtime that cannot start
+/// leaves the old image and its tracking untouched.
+///
+/// A worker thread is needed: layer data is read synchronously through
+/// `SyncIoBridge`, which blocks the OCI thread on the runtime handle, so
+/// only another thread can drive the network and engine I/O the reads wait
+/// for. A current-thread runtime would stall there.
+///
+/// The runtime is shut down in the background rather than dropped, because
+/// dropping it waits without a limit for blocking tasks such as a stuck
+/// DNS lookup; `create` must not hang on its way out.
+pub(crate) struct OciWorker {
+    /// Dropping the sender ends the worker's loop.
+    jobs: Option<std::sync::mpsc::Sender<OciJob>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OciWorker {
+    /// Starts the thread and returns once its runtime is running, so a
+    /// startup failure surfaces here rather than from a later job.
+    pub(crate) fn start() -> Result<Self, RunError> {
+        let (jobs, receiver) = std::sync::mpsc::channel::<OciJob>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+        let thread = std::thread::Builder::new()
+            .name("ext4kit-oci".to_owned())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .thread_name("ext4kit-oci-worker")
+                    .enable_all()
+                    .build();
+                let runtime = match runtime {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(()));
+                while let Ok(job) = receiver.recv() {
+                    job(&runtime);
+                }
+                // Dropping the runtime waits for every blocking task,
+                // including a resolver that never returns; a create that
+                // already wrote its image must not hang on the way out.
+                runtime.shutdown_background();
+            })
+            .map_err(RunError::Runtime)?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                jobs: Some(jobs),
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => Err(RunError::Runtime(error)),
+            Err(_) => Err(RunError::Work(anyhow::anyhow!(
+                "the OCI worker thread stopped before starting its runtime"
+            ))),
+        }
+    }
+
+    /// Runs `work` on the worker's runtime and waits for its result.
+    ///
+    /// Jobs own what they use: the worker has no access to the caller's
+    /// stack, which is what lets it live across several steps of a create.
+    /// A panicking job is reported as an error and the worker keeps going.
+    pub(crate) fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&tokio::runtime::Runtime) -> T + Send + 'static,
+    ) -> Result<T, RunError> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let job: OciJob = Box::new(move |runtime| {
+            let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(runtime)));
+            let _ = reply_tx.send(reply);
+        });
+        let jobs = self
+            .jobs
+            .as_ref()
+            .ok_or_else(|| RunError::Work(anyhow::anyhow!("the OCI worker is not running")))?;
+        jobs.send(job)
+            .map_err(|_| RunError::Work(anyhow::anyhow!("the OCI worker thread stopped")))?;
+        match reply_rx.recv() {
+            Ok(reply) => reply.map_err(|panic| {
+                RunError::Work(anyhow::anyhow!(
+                    "the OCI worker thread panicked: {}",
+                    panic_message(&*panic)
+                ))
+            }),
+            Err(_) => Err(RunError::Work(anyhow::anyhow!(
+                "the OCI worker thread stopped"
+            ))),
+        }
+    }
+}
+
+impl Drop for OciWorker {
+    /// Stops the worker and waits for its thread to finish.
+    fn drop(&mut self) {
+        // Dropping the sender ends the loop, so the join cannot wait on a
+        // job: `run` already waited for the last one. The join is quick
+        // because the worker shuts the runtime down without waiting for
+        // blocking work.
+        self.jobs.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The message of a caught panic payload, which is a `&str` or `String`
+/// for panics raised with `panic!` and opaque otherwise.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
+}
+
 /// Converts an estimated payload length to the ext4 image size, rounding up
 /// so the caller can pass it directly to `Ext4ImageBuilder::new_file`.
 pub fn image_size_mib(payload_bytes: u64, multiplier: u64) -> Result<usize> {
@@ -305,8 +447,8 @@ fn device<R: Read>(entry: &tar::Entry<'_, R>, major: bool) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LayerCompression, apply_compressed_layer, apply_layer, layer_compression, split_tar_path,
-        verify_platform,
+        LayerCompression, OciWorker, RunError, apply_compressed_layer, apply_layer,
+        layer_compression, split_tar_path, verify_platform,
     };
     use crate::{
         ext4::format::{EXT4_ROOT_INO, S_IFBLK},
@@ -552,6 +694,124 @@ mod tests {
             layer_compression("application/vnd.oci.image.layer.v1.tar+gzip+encrypted").is_err()
         );
         assert!(layer_compression("application/vnd.cncf.helm.chart.content.v1.tar+gzip").is_err());
+    }
+
+    #[test]
+    fn the_oci_worker_runs_work_on_its_own_thread() {
+        let caller = std::thread::current().id();
+        let worker = OciWorker::start().unwrap();
+        let worker_thread = worker.run(|_runtime| std::thread::current().id()).unwrap();
+        assert_ne!(worker_thread, caller);
+    }
+
+    #[test]
+    fn a_panicking_oci_job_becomes_an_error() {
+        let worker = OciWorker::start().unwrap();
+        let RunError::Work(error) = worker
+            .run::<()>(|_runtime| panic!("registry exploded"))
+            .unwrap_err()
+        else {
+            unreachable!("a panic is a work failure");
+        };
+        assert!(
+            format!("{error:#}").contains("registry exploded"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn dropping_the_worker_does_not_wait_for_a_blocking_task() {
+        // A resolver stuck in `getaddrinfo`, or any other blocking call,
+        // must not hold up a create that already wrote its image: the
+        // worker shuts the runtime down in the background.
+        let worker = OciWorker::start().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        worker
+            .run(move |runtime| {
+                runtime.spawn_blocking(move || {
+                    let _ = started_tx.send(());
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                });
+            })
+            .unwrap();
+        started_rx.recv().unwrap();
+        let started = std::time::Instant::now();
+        drop(worker);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "dropping the worker waited for a blocking task: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_layer_read_makes_progress_while_the_oci_thread_blocks() {
+        // Layer bytes are read through `SyncIoBridge`, which blocks the OCI
+        // thread on the runtime handle; only the runtime's worker can drive
+        // the I/O those reads wait for. A watchdog turns a stall into a
+        // failure instead of a hung test run.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let read = OciWorker::start().and_then(|worker| {
+                worker.run(|runtime| -> anyhow::Result<Vec<u8>> {
+                    use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
+                    let (mut writer, reader) = tokio::io::duplex(64);
+                    runtime.spawn(async move {
+                        tokio::io::AsyncWriteExt::write_all(&mut writer, b"layer").await?;
+                        tokio::io::AsyncWriteExt::shutdown(&mut writer).await
+                    });
+                    let stream = StreamReader::new(ReaderStream::new(reader));
+                    let mut bridge =
+                        SyncIoBridge::new_with_handle(stream, runtime.handle().clone());
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut bridge, &mut bytes)?;
+                    Ok(bytes)
+                })
+            });
+            let _ = sender.send(read);
+        });
+        let bytes = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("reading a layer stalled on the OCI runtime")
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, b"layer");
+    }
+
+    #[test]
+    fn an_import_runs_inside_a_caller_owned_runtime() {
+        // An embedder calls create from its own async context. The import
+        // path must do its runtime work on the OCI thread just like
+        // resolution, so drive a synthetic layer through the same
+        // SyncIoBridge route the registry and engine imports use, from
+        // inside a caller-owned runtime.
+        let caller_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entries = caller_runtime.block_on(async {
+            let worker = OciWorker::start().unwrap();
+            worker
+                .run(|runtime| -> anyhow::Result<Vec<String>> {
+                    use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
+                    let tar = layer(&[
+                        ("etc/", EntryType::Directory, b""),
+                        ("etc/conf", EntryType::Regular, b"x"),
+                    ]);
+                    let (mut writer, reader) = tokio::io::duplex(256);
+                    runtime.spawn(async move {
+                        tokio::io::AsyncWriteExt::write_all(&mut writer, &tar).await?;
+                        tokio::io::AsyncWriteExt::shutdown(&mut writer).await
+                    });
+                    let stream = StreamReader::new(ReaderStream::new(reader));
+                    let bridge = SyncIoBridge::new_with_handle(stream, runtime.handle().clone());
+                    let mut builder = builder();
+                    apply_compressed_layer(&mut builder, bridge, LayerCompression::Raw)?;
+                    Ok(names(&builder, EXT4_ROOT_INO))
+                })
+                .unwrap()
+        });
+        assert_eq!(entries.unwrap(), ["etc"]);
     }
 
     #[test]
