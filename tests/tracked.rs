@@ -10,6 +10,10 @@
 mod common;
 
 use common::{Image, arg, ext4kit};
+use ext4kit::api::{
+    self, CaptureOptions, ChangeKind, CreateOptions, HostPath, RebaseOptions, RebaseOutcome,
+    RebaseTarget, RepoOutcome, SnapshotOptions, TrackingOptions, Wip,
+};
 use ext4kit::ext4::Ext4ImageBuilder;
 use ext4kit::ext4::format::{
     BLOCK_SIZE, EXT2_ERROR_FS, EXT4_EXTENTS_FL, EXT4_FEATURE_COMPAT_HAS_JOURNAL,
@@ -2976,4 +2980,596 @@ fn an_image_without_read_sharing_is_reported() {
     assert!(stderr.contains("FILE_SHARE_READ"), "{stderr}");
     assert_eq!(head_sha(&fixture.repo, "out"), None, "no head is created");
     assert!(pending_refs(&fixture.repo, "out").is_empty());
+}
+
+// --- Working-tree capture and tracking rebase ----------------------------
+
+fn capture(repo: &Path, options: &CaptureOptions) -> Wip {
+    api::capture_working_tree(repo, options).expect("the working tree captures")
+}
+
+fn create_tracked_via_api(repo: &Path, image: &Path) -> api::CreateReport {
+    api::create(
+        image,
+        &CreateOptions {
+            host_paths: vec![HostPath::new(repo, "/opt")],
+            size_mib: Some(64),
+            tracking: Some(TrackingOptions::default()),
+            ..Default::default()
+        },
+    )
+    .expect("the tracked image is created")
+}
+
+fn rebase_via_api(image: &Path, label: &str, wip: &Wip, expected_base: &str) -> api::RebaseReport {
+    api::rebase(
+        image,
+        &RebaseOptions {
+            label: label.to_owned(),
+            targets: vec![RebaseTarget {
+                root: wip.root.clone(),
+                new_base: wip.commit.clone(),
+                dirty: wip.dirty,
+                expected_base: expected_base.to_owned(),
+            }],
+            unix_time: Some(1_700_000_000),
+            events: None,
+        },
+    )
+    .expect("the rebase succeeds")
+}
+
+/// Every file of the working tree, ignoring `.git` (git necessarily writes
+/// objects for the capture commit), as sorted `(path, bytes)` pairs.
+fn working_tree(repo: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![repo.to_owned()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy() == ".git" {
+                continue;
+            }
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(repo)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if entry.metadata().unwrap().is_dir() {
+                pending.push(path);
+            } else {
+                files.push((relative, fs::read(&path).unwrap()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn changed_kind(wip: &Wip, path: &str) -> Option<ChangeKind> {
+    wip.changed
+        .iter()
+        .find(|change| change.path == path)
+        .map(|change| change.kind)
+}
+
+#[test]
+fn capture_leaves_the_host_state_untouched_and_takes_every_change() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[
+        (".gitignore", "ignored.log\n"),
+        ("modified.txt", "old\n"),
+        ("staged.txt", "old\n"),
+        ("deleted.txt", "gone\n"),
+    ]);
+    let index_path = git_stdout(&fixture.repo, &["rev-parse", "--git-path", "index"]);
+    let index_path = fixture.repo.join(&index_path);
+
+    fs::write(fixture.repo.join("modified.txt"), "new\n").unwrap();
+    fs::write(fixture.repo.join("staged.txt"), "staged\n").unwrap();
+    git_ok(&fixture.repo, &["add", "staged.txt"]);
+    fs::remove_file(fixture.repo.join("deleted.txt")).unwrap();
+    fs::write(fixture.repo.join("untracked.txt"), "u\n").unwrap();
+    fs::write(fixture.repo.join("ignored.log"), "i\n").unwrap();
+
+    // The host state as it stands before the capture: this is what must
+    // survive it byte for byte.
+    let index_before = fs::read(&index_path).unwrap();
+    let refs_before = git_stdout(&fixture.repo, &["for-each-ref", "--format=%(refname)"]);
+    let tree_before = working_tree(&fixture.repo);
+    let wip = capture(&fixture.repo, &CaptureOptions::default());
+
+    assert_eq!(
+        fs::read(&index_path).unwrap(),
+        index_before,
+        "the real index is byte-identical"
+    );
+    assert!(!index_path.with_extension("lock").exists());
+    assert!(!fixture.repo.join(".git/index.lock").exists());
+    assert_eq!(
+        git_stdout(&fixture.repo, &["for-each-ref", "--format=%(refname)"]),
+        refs_before,
+        "no ref moves"
+    );
+    assert_eq!(
+        working_tree(&fixture.repo),
+        tree_before,
+        "the working tree is untouched"
+    );
+    assert_eq!(
+        changed_kind(&wip, "modified.txt"),
+        Some(ChangeKind::Modified)
+    );
+    assert_eq!(changed_kind(&wip, "staged.txt"), Some(ChangeKind::Modified));
+    assert_eq!(changed_kind(&wip, "deleted.txt"), Some(ChangeKind::Deleted));
+    assert_eq!(changed_kind(&wip, "untracked.txt"), Some(ChangeKind::Added));
+    assert_eq!(
+        changed_kind(&wip, "ignored.log"),
+        None,
+        "ignored files stay out"
+    );
+    assert_eq!(
+        git_stdout(
+            &fixture.repo,
+            &["cat-file", "-p", &format!("{}:staged.txt", wip.commit)]
+        ),
+        "staged"
+    );
+    assert_eq!(
+        git_stdout(
+            &fixture.repo,
+            &["cat-file", "-p", &format!("{}:untracked.txt", wip.commit)]
+        ),
+        "u"
+    );
+}
+
+#[test]
+fn capture_of_a_clean_tree_is_not_dirty() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let head = git_stdout(&fixture.repo, &["rev-parse", "HEAD"]);
+    let wip = capture(&fixture.repo, &CaptureOptions::default());
+    assert!(!wip.dirty);
+    assert!(wip.changed.is_empty());
+    assert_eq!(wip.head.as_deref(), Some(head.as_str()));
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", &format!("{}^", wip.commit)]),
+        head
+    );
+}
+
+#[test]
+fn capture_of_an_unborn_head_has_no_parent() {
+    if !git_ready() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let repo = directory.path().join("unborn");
+    fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &["init", "--quiet"]);
+    fs::write(repo.join("a.txt"), "a\n").unwrap();
+    let wip = capture(&repo, &CaptureOptions::default());
+    assert_eq!(wip.head, None);
+    assert!(wip.dirty);
+    assert_eq!(
+        git_stdout(&repo, &["rev-list", "--parents", "-n", "1", &wip.commit])
+            .split_whitespace()
+            .count(),
+        1,
+        "the capture commit has no parent"
+    );
+}
+
+#[test]
+fn capture_keeps_head_gitlinks_and_never_adds_new_ones() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let head = git_stdout(&fixture.repo, &["rev-parse", "HEAD"]);
+    git_ok(
+        &fixture.repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},sub"),
+        ],
+    );
+    git_ok(&fixture.repo, &["commit", "--quiet", "-m", "gitlink"]);
+    // A nested repository that is not a gitlink in HEAD.
+    init_repo_at(&fixture.repo.join("nested"), &[("x.txt", "x\n")], "nested");
+
+    let wip = capture(&fixture.repo, &CaptureOptions::default());
+
+    let tree = git_stdout(&fixture.repo, &["ls-tree", "-r", &wip.commit]);
+    assert!(
+        tree.lines()
+            .any(|line| line.ends_with("\tsub") && line.starts_with("160000")),
+        "HEAD's gitlink survives: {tree}"
+    );
+    assert!(
+        !tree.lines().any(|line| line.ends_with("\tnested")),
+        "a nested repository never becomes a gitlink: {tree}"
+    );
+}
+
+#[test]
+fn capture_uses_a_linked_worktrees_own_index() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let worktree = fixture.directory.path().join("wt");
+    git_ok(
+        &fixture.repo,
+        &["worktree", "add", "--detach", worktree.to_str().unwrap()],
+    );
+    let main_index = fs::read(fixture.repo.join(".git/index")).unwrap();
+    fs::write(worktree.join("a.txt"), "wt\n").unwrap();
+
+    let wip = capture(&worktree, &CaptureOptions::default());
+
+    assert!(wip.dirty);
+    assert_eq!(
+        git_stdout(
+            &worktree,
+            &["cat-file", "-p", &format!("{}:a.txt", wip.commit)]
+        ),
+        "wt"
+    );
+    assert_eq!(
+        fs::read(fixture.repo.join(".git/index")).unwrap(),
+        main_index,
+        "the main checkout's index is untouched"
+    );
+}
+
+#[test]
+fn capture_pins_the_fast_import_identity() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    // The local identity is unset so only the environment can supply one;
+    // a global config may still exist, which is exactly the point — the
+    // capture must not consult it.
+    let _ = git(&fixture.repo, &["config", "--unset", "user.email"]);
+    let _ = git(&fixture.repo, &["config", "--unset", "user.name"]);
+    fs::write(fixture.repo.join("a.txt"), "changed\n").unwrap();
+    let wip = capture(
+        &fixture.repo,
+        &CaptureOptions {
+            unix_time: Some(1_700_000_123),
+            ..Default::default()
+        },
+    );
+    let commit = git_stdout(&fixture.repo, &["cat-file", "-p", &wip.commit]);
+    let who = "ext4kit <ext4kit@localhost> 1700000123 +0000";
+    assert!(commit.contains(&format!("author {who}")), "{commit}");
+    assert!(commit.contains(&format!("committer {who}")), "{commit}");
+}
+
+#[test]
+fn rebase_retires_the_chain_and_removes_the_snapshot_report() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = fixture.image("out.img");
+    let created = create_tracked_via_api(&fixture.repo, &image);
+    let tracking = created.tracking.expect("the create is tracked");
+    let old_base = tracking.repos[0].base_commit.clone();
+
+    // Publish a snapshot so a head exists and a report was written.
+    let edited = fixture.directory.path().join("edited.txt");
+    fs::write(&edited, "agent\n").unwrap();
+    edit_ok(&image, &["write", &arg(&edited), "/opt/repo/a.txt"]);
+    let report_file = report_path(&image);
+    let snap = api::snapshot(
+        &image,
+        &SnapshotOptions {
+            report_path: Some(report_file.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(snap.repos[0].outcome, RepoOutcome::Published(_)),
+        "{:?}",
+        snap.repos[0].outcome
+    );
+    let old_head = head_sha(&fixture.repo, "out").expect("a head exists");
+    assert!(report_file.exists());
+
+    fs::write(fixture.repo.join("a.txt"), "host edit\n").unwrap();
+    let wip = capture(&fixture.repo, &CaptureOptions::default());
+    let rebase = rebase_via_api(&image, &tracking.label, &wip, &old_base);
+
+    let RebaseOutcome::Rebased { previous } = &rebase.repos[0].outcome else {
+        panic!("expected a rebase, got {:?}", rebase.repos[0].outcome);
+    };
+    assert_eq!(
+        previous,
+        &vec![
+            (
+                "refs/ext4kit/out/previous/1700000000/base".to_owned(),
+                old_base.clone()
+            ),
+            (
+                "refs/ext4kit/out/previous/1700000000/head".to_owned(),
+                old_head.clone()
+            ),
+        ]
+    );
+    assert_eq!(base_sha(&fixture.repo, "out"), wip.commit);
+    assert_eq!(head_sha(&fixture.repo, "out"), None, "the head is retired");
+    assert!(!report_file.exists(), "the stale report is removed");
+    let record = &sidecar(&image)["repos"][0];
+    assert_eq!(record["base_commit"], wip.commit);
+    assert_eq!(record["dirty_at_create"], wip.dirty);
+}
+
+#[test]
+fn two_rebases_within_one_second_use_distinct_generations() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = fixture.image("out.img");
+    let created = create_tracked_via_api(&fixture.repo, &image);
+    let tracking = created.tracking.expect("the create is tracked");
+    let base = tracking.repos[0].base_commit.clone();
+
+    fs::write(fixture.repo.join("a.txt"), "first\n").unwrap();
+    let first = capture(&fixture.repo, &CaptureOptions::default());
+    rebase_via_api(&image, &tracking.label, &first, &base);
+
+    fs::write(fixture.repo.join("a.txt"), "second\n").unwrap();
+    let second = capture(&fixture.repo, &CaptureOptions::default());
+    let rebase = rebase_via_api(&image, &tracking.label, &second, &first.commit);
+
+    let RebaseOutcome::Rebased { previous } = &rebase.repos[0].outcome else {
+        panic!("expected a rebase, got {:?}", rebase.repos[0].outcome);
+    };
+    assert_eq!(
+        previous[0].0, "refs/ext4kit/out/previous/1700000001/base",
+        "the second retirement moves to the next free second"
+    );
+    assert_eq!(base_sha(&fixture.repo, "out"), second.commit);
+}
+
+#[test]
+fn a_rebase_does_not_open_the_image() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = fixture.image("out.img");
+    let created = create_tracked_via_api(&fixture.repo, &image);
+    let tracking = created.tracking.expect("the create is tracked");
+    let base = tracking.repos[0].base_commit.clone();
+    fs::write(fixture.repo.join("a.txt"), "host\n").unwrap();
+    let wip = capture(&fixture.repo, &CaptureOptions::default());
+    fs::remove_file(&image).unwrap();
+
+    let rebase = rebase_via_api(&image, &tracking.label, &wip, &base);
+    assert!(matches!(
+        rebase.repos[0].outcome,
+        RebaseOutcome::Rebased { .. }
+    ));
+    assert_eq!(base_sha(&fixture.repo, "out"), wip.commit);
+}
+
+#[test]
+fn rebase_refuses_an_include_ignored_baseline() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = fixture.image("out.img");
+    let created = api::create(
+        &image,
+        &CreateOptions {
+            host_paths: vec![HostPath::new(&fixture.repo, "/opt")],
+            size_mib: Some(64),
+            tracking: Some(TrackingOptions {
+                include_ignored: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tracking = created.tracking.expect("the create is tracked");
+    let wip = capture(&fixture.repo, &CaptureOptions::default());
+    let error = api::rebase(
+        &image,
+        &RebaseOptions {
+            label: tracking.label.clone(),
+            targets: vec![RebaseTarget {
+                root: wip.root.clone(),
+                new_base: wip.commit.clone(),
+                dirty: wip.dirty,
+                expected_base: tracking.repos[0].base_commit.clone(),
+            }],
+            unix_time: Some(1_700_000_000),
+            events: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ext4kit::api::Error::RebaseRefused(ext4kit::api::RebaseRefusal::IncludeIgnored)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        base_sha(&fixture.repo, "out"),
+        tracking.repos[0].base_commit,
+        "no ref moved"
+    );
+}
+
+#[test]
+fn one_failed_repository_leaves_the_other_rebased() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let other = fixture.directory.path().join("other");
+    init_repo_at(&other, &[("b.txt", "b\n")], "other");
+    let image = fixture.image("out.img");
+    let created = api::create(
+        &image,
+        &CreateOptions {
+            host_paths: vec![
+                HostPath::new(&fixture.repo, "/opt"),
+                HostPath::new(&other, "/srv"),
+            ],
+            size_mib: Some(64),
+            tracking: Some(TrackingOptions::default()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tracking = created.tracking.expect("the create is tracked");
+    fs::write(fixture.repo.join("a.txt"), "first\n").unwrap();
+    fs::write(other.join("b.txt"), "second\n").unwrap();
+    let first = capture(&fixture.repo, &CaptureOptions::default());
+    let second = capture(&other, &CaptureOptions::default());
+
+    let by_root = |root: &str| {
+        tracking
+            .repos
+            .iter()
+            .find(|repo| repo.root == root)
+            .expect("the root is tracked")
+            .base_commit
+            .clone()
+    };
+    let report = api::rebase(
+        &image,
+        &RebaseOptions {
+            label: tracking.label.clone(),
+            targets: vec![
+                RebaseTarget {
+                    root: first.root.clone(),
+                    new_base: first.commit.clone(),
+                    dirty: first.dirty,
+                    expected_base: by_root(&first.root),
+                },
+                RebaseTarget {
+                    root: second.root.clone(),
+                    new_base: second.commit.clone(),
+                    dirty: second.dirty,
+                    expected_base: "f".repeat(40),
+                },
+            ],
+            unix_time: Some(1_700_000_000),
+            events: None,
+        },
+    )
+    .unwrap();
+
+    assert!(matches!(
+        report.repos[0].outcome,
+        RebaseOutcome::Rebased { .. }
+    ));
+    assert!(matches!(
+        report.repos[1].outcome,
+        RebaseOutcome::Failed(ext4kit::api::RebaseFailure::BaseMoved { .. })
+    ));
+    assert_eq!(base_sha(&fixture.repo, "out"), first.commit);
+    assert_eq!(base_sha(&other, "out"), by_root(&second.root));
+    let sidecar = sidecar(&image);
+    let record = |root: &str| {
+        sidecar["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["root"] == root)
+            .unwrap()["base_commit"]
+            .clone()
+    };
+    assert_eq!(record(&first.root), first.commit);
+    assert_eq!(record(&second.root), by_root(&second.root));
+}
+
+/// The invariant everything else exists to protect: a guest tree whose
+/// content equals the capture's tree snapshots to no changes against a
+/// base of the capture. Run with `core.autocrlf` unset and `true`.
+#[test]
+fn a_captured_working_tree_snapshots_to_no_changes_against_itself() {
+    if !git_ready() {
+        return;
+    }
+    for autocrlf in [None, Some("true")] {
+        let fixture = fixture(&[
+            (".gitattributes", "*.tmp text eol=lf\n"),
+            (".gitignore", "ignored.log\n"),
+            ("modified.txt", "old\n"),
+            ("deleted.txt", "gone\n"),
+            ("crlf.tmp", "a\r\nb\r\n"),
+        ]);
+        if let Some(value) = autocrlf {
+            git_ok(&fixture.repo, &["config", "core.autocrlf", value]);
+        }
+        fs::write(fixture.repo.join("modified.txt"), "new\r\n").unwrap();
+        git_ok(&fixture.repo, &["add", "modified.txt"]);
+        fs::remove_file(fixture.repo.join("deleted.txt")).unwrap();
+        fs::write(fixture.repo.join("added.txt"), "added\r\nline\r\n").unwrap();
+        fs::write(fixture.repo.join("crlf.tmp"), "x\r\ny\r\n").unwrap();
+        fs::write(fixture.repo.join("ignored.log"), "ignored\n").unwrap();
+
+        let wip = capture(&fixture.repo, &CaptureOptions::default());
+        let image = fixture.image("out.img");
+        let created = create_tracked_via_api(&fixture.repo, &image);
+        let tracking = created.tracking.expect("the create is tracked");
+        let rebase = rebase_via_api(
+            &image,
+            &tracking.label,
+            &wip,
+            &tracking.repos[0].base_commit,
+        );
+        assert!(
+            matches!(rebase.repos[0].outcome, RebaseOutcome::Rebased { .. }),
+            "autocrlf={autocrlf:?}: {:?}",
+            rebase.repos[0].outcome
+        );
+
+        let snap = api::snapshot(&image, &SnapshotOptions::default()).unwrap();
+        assert_eq!(
+            snap.repos[0].outcome,
+            RepoOutcome::NoChanges,
+            "autocrlf={autocrlf:?}: {:?} {:?}",
+            snap.repos[0].notes,
+            snap.repos[0].details
+        );
+
+        // One edit in the image is exactly one change.
+        let edited = fixture.directory.path().join("edited.txt");
+        fs::write(&edited, "one edit\n").unwrap();
+        edit_ok(&image, &["write", &arg(&edited), "/opt/repo/modified.txt"]);
+        let snap = api::snapshot(&image, &SnapshotOptions::default()).unwrap();
+        assert!(
+            matches!(snap.repos[0].outcome, RepoOutcome::Published(_)),
+            "autocrlf={autocrlf:?}: {:?}",
+            snap.repos[0].outcome
+        );
+        let changes = &snap.repos[0].changes;
+        assert_eq!(
+            changes.added.len() + changes.modified.len() + changes.deleted.len(),
+            1,
+            "autocrlf={autocrlf:?}: {changes:?}"
+        );
+        assert_eq!(changes.modified, vec!["modified.txt".to_owned()]);
+    }
 }

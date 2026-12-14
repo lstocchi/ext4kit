@@ -214,6 +214,79 @@ sidecar, and never moves refs that belong to another image. A label the
 foreign refs happen to use still collides, so the image is not silently
 given another image's history.
 
+## Working-tree capture and rebase (library API)
+
+A wrapper that applies an agent's work on the host and then wants to
+restart the review chain from that state uses two entry points in
+`ext4kit::api`:
+
+```rust
+let wip = capture_working_tree(&repo, &CaptureOptions::default())?;
+// create the image, then:
+rebase(&image, &RebaseOptions {
+    label: tracking.label,
+    targets: vec![RebaseTarget {
+        root: wip.root,
+        new_base: wip.commit,
+        dirty: wip.dirty,
+        expected_base: tracking.repos[0].base_commit,
+    }],
+    ..Default::default()
+})?;
+```
+
+**`capture_working_tree(repo, &CaptureOptions) -> Wip`** turns a
+repository root into one commit whose tree is the host working tree:
+staged changes, unstaged changes, deletions and untracked non-ignored
+files. It never touches the caller's index, refs or files: every git
+command runs against a throwaway copy of the real index (resolved through
+`git rev-parse --git-path index`, so linked worktrees use their own
+index), which is removed on every path. Ignored files never go in, and a
+moved submodule checkout is never recorded — `HEAD`'s gitlink entries are
+kept unchanged. The commit is authored and committed as
+`ext4kit <ext4kit@localhost> <unix_time> +0000`, the same identity a base
+or a snapshot uses, so no host `user.email` is needed. A clean tree still
+produces a commit, whose tree equals `HEAD`'s.
+
+The limits match `create`: a file over `max_blob_bytes` (100 MiB by
+default) is reported in `left_out`, a tracked one keeps `HEAD`'s blob, and
+a total over `max_total_bytes` fails with `Error::BudgetExceeded` before
+any commit is written.
+
+**`rebase(image, &RebaseOptions) -> RebaseReport`** makes each target's
+`new_base` the label's `base`, moves the old `base` (and `head`, when it
+exists) to `refs/ext4kit/<label>/previous/<unix-ts>/`, deletes `head`, and
+rewrites the sidecar once with the new `base_commit` and
+`dirty_at_create`. It never opens the image — only the sidecar and the
+repositories are read — so it works while the VM holds the image. Each
+repository is updated in one `update-ref --stdin` transaction:
+`update base <new> <expected_base>` both verifies the caller's view and
+moves the ref, and a base that moved fails that repository with
+`RebaseFailure::BaseMoved` without touching it. After the rebase the
+label looks exactly like a fresh `create`: `base` only, and the first
+snapshot creates `head` again. `pending/` is left alone, so a snapshot
+racing the rebase loses its compare-and-swap on `head` and reports
+`concurrent` rather than publishing on top of the new base.
+
+Run-level refusals happen before any ref moves: a sidecar label
+mismatch, a root the sidecar does not track, an `include_ignored` baseline
+(a capture can never contain ignored files), and a `new_base` that is not
+a commit with at most one parent. Per-repository failures are reported
+and do not undo repositories that already rebased, as with a snapshot.
+The stale `<image>.ext4kit-snapshot.json` report is removed once something
+rebased; a removal failure is a warning.
+
+The capture and the baseline must normalize identically, or every
+mismatch later shows up as fake agent work in a diff. The invariant is:
+
+> a guest tree whose content equals `wip`'s tree must snapshot to no
+> changes against a base of `wip`.
+
+Capture goes through `git add`, while `create` and `snapshot` use
+ext4kit's own mirror of git's conversion rules; the end-to-end tests run
+the invariant with `core.autocrlf` unset and with `core.autocrlf=true`,
+plus `eol=` attributes, CRLF content, deletions and ignored files.
+
 ## Labels
 
 The label names the ref namespace and defaults to the image file stem

@@ -23,6 +23,7 @@ mod fast_import;
 mod objects;
 mod repo;
 mod text;
+mod worktree;
 
 pub use attrs::{
     AttrValue, Autocrlf, ConversionRoute, EolRule, PathAttrs, check_attr, conversion_route,
@@ -33,6 +34,7 @@ pub use fast_import::{FastImport, fi_path, fi_path_bytes};
 pub use objects::{CatFileBatch, HashObject};
 pub use repo::{ParentTree, Repo, TreeEntry, discover_repo};
 pub use text::{SPOOL_MEMORY_LIMIT, Spool, TextStat, crlf_to_git, is_binary, reference_has_crlf};
+pub use worktree::{IndexEntry, RawChange, StatusEntry, worktree_path};
 
 use anyhow::{Context, Result, anyhow};
 use std::path::Path;

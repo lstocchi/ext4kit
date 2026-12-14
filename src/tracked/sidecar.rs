@@ -2,10 +2,11 @@
 //! ties an image to the git refs holding its snapshots.
 //!
 //! The sidecar lives next to the image, deliberately: an in-image baseline
-//! would be agent-writable. It is written only by `create`, atomically
-//! (a temporary file, `sync_all`, then a rename), and its `image_uuid`
-//! must match the filesystem `s_uuid`, which guards against wrapper
-//! mix-ups — not against the agent, who can rewrite `s_uuid`.
+//! would be agent-writable. It is written by `create` and rewritten by
+//! `rebase`, atomically (a temporary file, `sync_all`, then a rename), and
+//! its `image_uuid` must match the filesystem `s_uuid`, which guards
+//! against wrapper mix-ups — not against the agent, who can rewrite
+//! `s_uuid`.
 
 use super::{Mapping, MappingKind};
 use crate::error::Error;

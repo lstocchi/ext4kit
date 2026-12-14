@@ -102,21 +102,16 @@ pub(crate) fn label_in_use(repo: &Repo, label: &str) -> Result<bool> {
         }))
 }
 
-/// Moves `label`'s `base` and `head` refs to
-/// `refs/ext4kit/<label>/previous/<timestamp>/` in one transaction and
-/// returns the moved `(ref, sha)` pairs. These refs have no reflog
-/// (nothing outside heads, remotes and notes does), so the move is the
-/// only recovery path for unapplied agent work — two re-creates within
-/// one second therefore land in distinct generations: the first free
-/// timestamp at or after the given one is used, and the refs are
-/// `create`d so a race that slips through fails loudly instead of
-/// overwriting a generation.
-pub(crate) fn move_to_previous(
+/// The first `previous/<timestamp>/` generation at or after `timestamp`
+/// whose `base` and `head` refs are both absent. Two retirements within
+/// one second therefore land in distinct generations instead of
+/// overwriting one, and the refs are `create`d so a race that slips
+/// through fails loudly.
+pub(crate) fn next_previous_generation(
     repo: &Repo,
-    label: &str,
+    refs: &TrackedRefs,
     timestamp: u64,
-) -> Result<Vec<(String, String)>> {
-    let refs = TrackedRefs::for_label(label);
+) -> Result<u64> {
     let mut timestamp = timestamp;
     while CHAIN_NAMES.iter().any(|name| {
         repo.rev_parse_optional(&format!("{}{name}", refs.previous_prefix(timestamp)))
@@ -124,20 +119,64 @@ pub(crate) fn move_to_previous(
     }) {
         timestamp += 1;
     }
-    let mut moved = Vec::new();
+    Ok(timestamp)
+}
+
+/// The `create previous/<timestamp>/<name> <sha>` commands that retire the
+/// chain refs in `values` (`("base", sha)` and, when present,
+/// `("head", sha)`), plus the `(ref, sha)` pairs they create. The naming
+/// lives here so `move_to_previous` and the rebase transaction can never
+/// disagree about it.
+pub(crate) fn previous_creation(
+    refs: &TrackedRefs,
+    timestamp: u64,
+    values: &[(&str, &str)],
+) -> (String, Vec<(String, String)>) {
     let mut commands = String::new();
+    let mut created = Vec::new();
+    for name in CHAIN_NAMES {
+        let Some((_, sha)) = values.iter().find(|(value, _)| *value == name) else {
+            continue;
+        };
+        let to = format!("{}{name}", refs.previous_prefix(timestamp));
+        commands.push_str(&format!("create {to} {sha}\n"));
+        created.push((to, (*sha).to_owned()));
+    }
+    (commands, created)
+}
+
+/// Moves `label`'s `base` and `head` refs to
+/// `refs/ext4kit/<label>/previous/<timestamp>/` in one transaction and
+/// returns the moved `(ref, sha)` pairs. These refs have no reflog
+/// (nothing outside heads, remotes and notes does), so the move is the
+/// only recovery path for unapplied agent work; see
+/// [`next_previous_generation`] for why the generation search matters and
+/// [`previous_creation`] for the shared naming.
+pub(crate) fn move_to_previous(
+    repo: &Repo,
+    label: &str,
+    timestamp: u64,
+) -> Result<Vec<(String, String)>> {
+    let refs = TrackedRefs::for_label(label);
+    let timestamp = next_previous_generation(repo, &refs, timestamp)?;
+    let mut existing: Vec<(&str, String)> = Vec::new();
     for name in CHAIN_NAMES {
         let from = format!("{}{name}", refs.chain);
         let Some(sha) = repo.rev_parse_optional(&from)? else {
             continue;
         };
-        let to = format!("{}{name}", refs.previous_prefix(timestamp));
-        commands.push_str(&format!("create {to} {sha}\n"));
-        commands.push_str(&format!("delete {from}\n"));
-        moved.push((to, sha));
+        existing.push((name, sha));
     }
+    let values: Vec<(&str, &str)> = existing
+        .iter()
+        .map(|(name, sha)| (*name, sha.as_str()))
+        .collect();
+    let (mut commands, moved) = previous_creation(&refs, timestamp, &values);
     if commands.is_empty() {
         return Ok(moved);
+    }
+    for (name, _) in &existing {
+        commands.push_str(&format!("delete {}{name}\n", refs.chain));
     }
     repo.update_ref_stdin(&commands)?;
     Ok(moved)
