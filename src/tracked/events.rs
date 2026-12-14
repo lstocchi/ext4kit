@@ -68,8 +68,9 @@ pub enum Warning {
     /// A base ref this run created could not be removed after tracking
     /// failed, so a retry has to delete it.
     PartialRefCleanup { repo: String, reason: String },
-    /// Tracking failed after the image was written and the image could not
-    /// be removed, so it was left on disk.
+    /// The create failed after it began writing the image (while importing,
+    /// writing or tracking) and the image could not be removed, so it was
+    /// left on disk.
     ImageNotRemoved { image: PathBuf, reason: String },
     /// The output's sidecar records a different image's UUID, so its refs
     /// are not this image's and are left alone.
@@ -161,7 +162,7 @@ impl fmt::Display for Warning {
             ),
             Self::ImageNotRemoved { image, reason } => write!(
                 formatter,
-                "warning: tracking failed and {} could not be removed: {reason}",
+                "warning: the create failed and {} could not be removed: {reason}",
                 image.display()
             ),
             Self::ForeignSidecar {

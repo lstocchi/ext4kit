@@ -13,7 +13,7 @@ use crate::{
     ext4::format::EXT4_ROOT_INO,
     host::HostTree,
     oci::{
-        image_size_mib,
+        self, image_size_mib,
         local::{Engine, LocalImage},
         remote::RemoteImage,
     },
@@ -272,7 +272,8 @@ pub struct TrackingOptions {
     /// image: that image was retired first (a final snapshot, and its refs
     /// moved to `previous/<timestamp>/`) and its file overwritten, so after
     /// a failed tracking step neither image is on disk. Its work is in git
-    /// under `previous/`. This affects replacing an existing image; a
+    /// under `previous/`. The same holds when the import fails after the
+    /// old image was retired. This affects replacing an existing image; a
     /// wrapper that creates each image fresh under a unique label, as
     /// sluice does, never sees it.
     pub allow_untracked: bool,
@@ -363,11 +364,18 @@ pub struct RetiredReport {
 /// missing. A tracking failure after the write is [`Error::TrackingFailed`]
 /// unless `options.tracking.allow_untracked` kept the image.
 ///
-/// **Blocking.** The call is synchronous and does the whole import on the
-/// calling thread. With `options.base` set it also creates and drives an
-/// internal Tokio runtime, so it must not be called from inside another
-/// runtime's async context: an async caller should run it on a blocking
-/// worker (`spawn_blocking`) or a plain thread.
+/// A failure after the output file was created (importing the base image
+/// or a host path, a panic in either, or writing the metadata) removes the
+/// partial image, so an `Err` never leaves a half-built file at `output`;
+/// a removal that fails is [`Warning::ImageNotRemoved`]. An old image at
+/// `output` is already gone by then, as described on
+/// [`TrackingOptions::allow_untracked`].
+///
+/// **Blocking.** The call is synchronous and does the import on the
+/// calling thread, so an async caller should run it on a blocking worker
+/// (`spawn_blocking`) to keep its executor free. The base image is pulled
+/// and applied on a scoped thread that owns its own runtime, so the call
+/// is safe from inside another runtime's async context.
 pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport, Error> {
     let mut reporter = Reporter::new(options.events.clone());
     // The size check runs before the host paths are touched: a requested
@@ -416,22 +424,28 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport, Er
         .collect();
     let (prepared, old_tracking) =
         prepare_tracking(&sources, output, &tracking_flags, &mut reporter)?;
-    // The runtime only drives engine and registry I/O; image import itself
-    // runs on this thread and blocks on it.
-    let base = match &options.base {
-        Some(base) => {
-            let runtime = tokio::runtime::Runtime::new().map_err(|source| Error::Io {
-                context: "cannot start the runtime that pulls the base image".to_owned(),
-                source,
-            })?;
-            let source = runtime.block_on(resolve_image(base)).map_err(Error::Oci)?;
-            Some((runtime, source))
+    // The OCI thread and its runtime start before anything destructive, so
+    // a runtime that cannot start leaves the old image and its tracking
+    // untouched. Resolution and import then share that runtime and the
+    // clients built on it, so nothing outlives the runtime it was made for.
+    let oci = if options.base.is_some() {
+        Some(oci::OciWorker::start().map_err(oci_worker_failure)?)
+    } else {
+        None
+    };
+    let base = match (&options.base, &oci) {
+        (Some(base), Some(oci)) => {
+            let base = base.clone();
+            let resolved = oci
+                .run(move |runtime| runtime.block_on(resolve_image(&base)).map_err(Error::Oci))
+                .map_err(oci_worker_failure)?;
+            Some(resolved?)
         }
-        None => None,
+        _ => None,
     };
     let base_size = base
         .as_ref()
-        .map(|(_, source)| source.size_mib())
+        .map(ImageSource::size_mib)
         .transpose()
         .map_err(Error::Oci)?;
     // Retiring the old tracking state runs after the network work — a
@@ -475,35 +489,117 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport, Er
             (size, Some(trees))
         }
     };
-    let mut builder = if options.no_journal {
+    let builder = if options.no_journal {
         Ext4ImageBuilder::new_file_without_journal(image_size_mb, output)
             .map_err(|source| create_file_error(output, source))?
     } else {
         Ext4ImageBuilder::new_file(image_size_mb, output)
             .map_err(|source| create_file_error(output, source))?
     };
+    // `new_file` truncated the output, so from here a failure leaves an
+    // unusable, half-built image where the old one was. Remove it rather
+    // than let an embedder that survives the error, a panicking import
+    // included, find a file that looks like an image. The builder has been
+    // dropped by then, which releases the file mapping that would keep
+    // Windows from deleting it.
+    let fs_uuid = match populate_and_write(
+        builder,
+        output,
+        options,
+        &additions,
+        host_trees,
+        base,
+        oci,
+        &mut reporter,
+    ) {
+        Ok(fs_uuid) => fs_uuid,
+        Err(error) => {
+            // The error stays the caller's answer; a file that would not go
+            // away is reported through `Warning::ImageNotRemoved`.
+            remove_failed_image(output, &mut reporter);
+            return Err(error);
+        }
+    };
+
+    let tracking = match prepared {
+        Some(prepared) => {
+            reporter.phase(Phase::Publishing);
+            finish_or_warn(
+                output,
+                fs_uuid,
+                &prepared,
+                image_size_mb,
+                tracking,
+                &mut reporter,
+            )?
+        }
+        None => None,
+    };
+    Ok(CreateReport {
+        size_mib: image_size_mb as u64,
+        fs_uuid,
+        tracking,
+        retired: retired.map(|retired| RetiredReport {
+            label: retired.label,
+            snapshot: retired.snapshot,
+            previous: retired.previous,
+        }),
+        warnings: reporter.into_warnings(),
+    })
+}
+
+/// Fills the freshly created image (base image, then host additions, then
+/// the root owner) and writes its metadata to `output`, returning the
+/// filesystem UUID.
+///
+/// Takes the builder by value so it is dropped, and its file mapping
+/// released, by the time this returns, also on error.
+#[allow(clippy::too_many_arguments)] // One call site; the arguments are create's own locals.
+fn populate_and_write(
+    mut builder: Ext4ImageBuilder,
+    output: &Path,
+    options: &CreateOptions,
+    additions: &[Addition],
+    host_trees: Option<Vec<HostTree>>,
+    base: Option<ImageSource>,
+    oci: Option<oci::OciWorker>,
+    reporter: &mut Reporter,
+) -> Result<[u8; 16], Error> {
     // Creating a file-backed image can fall back to a dense file; report
     // that now, not after the whole import.
-    flush_builder_warnings(&mut builder, &mut reporter);
+    flush_builder_warnings(&mut builder, reporter);
 
     builder.create_root_dir().map_err(builder_failure)?;
     builder.create_lost_and_found().map_err(builder_failure)?;
     builder.reserve_inodes();
     builder.set_host_owner(options.host_owner);
 
-    if let Some((runtime, source)) = &base {
+    if let Some(source) = base {
+        // Report the phase here, on the caller's thread, like every other
+        // phase: a callback never moves to the library's OCI thread.
         reporter.phase(Phase::Pulling);
-        match source {
-            ImageSource::Local(image) => image
-                .import(&mut builder, runtime.handle())
-                .map_err(oci_failure)?,
-            ImageSource::Remote(image) => image
-                .import(&mut builder, runtime.handle())
-                .map_err(oci_failure)?,
-        }
+        let oci = oci.as_ref().expect("a base image implies an OCI worker");
+        // The builder travels with the job and comes back: the worker has
+        // no access to the caller's stack, and the import result must not
+        // hide the builder, because warnings are read from it afterwards.
+        let (returned_builder, imported) = oci
+            .run(move |runtime| {
+                let imported = match source {
+                    ImageSource::Local(image) => image.import(&mut builder, runtime.handle()),
+                    ImageSource::Remote(image) => image.import(&mut builder, runtime.handle()),
+                };
+                (builder, imported)
+            })
+            .map_err(oci_worker_failure)?;
+        builder = returned_builder;
+        imported.map_err(oci_failure)?;
         // Skipped xattrs surface while the layers are applied.
-        flush_builder_warnings(&mut builder, &mut reporter);
+        flush_builder_warnings(&mut builder, reporter);
     }
+    // The base image is applied, so the OCI runtime is no longer needed.
+    // Stop it now instead of at the end of the run: an idle worker and its
+    // runtime must not outlive the import.
+    drop(oci);
 
     // Import a directory before anything that needs it as a destination.  This
     // lets `--add b:/a` provide `/a/b` for a later `--add c:/a/b`.
@@ -531,7 +627,7 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport, Er
 
     // Covers anything the host import ever reports; taking an empty list is
     // free.
-    flush_builder_warnings(&mut builder, &mut reporter);
+    flush_builder_warnings(&mut builder, reporter);
 
     let fs_uuid = builder.superblock.s_uuid;
     let output_text = output.to_str().ok_or_else(|| {
@@ -546,36 +642,26 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport, Er
             context: format!("cannot write {}", output.display()),
             source,
         })?;
+    // Returning drops the builder, and with it the file mapping that would
+    // keep Windows from removing the image if tracking fails next.
+    Ok(fs_uuid)
+}
 
-    // A file-backed builder holds the file mapping, which keeps the image
-    // from being removed on Windows; release it before tracking can fail.
-    drop(builder);
-
-    let tracking = match prepared {
-        Some(prepared) => {
-            reporter.phase(Phase::Publishing);
-            finish_or_warn(
-                output,
-                fs_uuid,
-                &prepared,
-                image_size_mb,
-                tracking,
-                &mut reporter,
-            )?
+/// Removes the image a failed create left at `output`, reporting a removal
+/// that fails as [`Warning::ImageNotRemoved`] rather than replacing the
+/// error that caused it. Returns whether the image is gone.
+fn remove_failed_image(output: &Path, reporter: &mut Reporter) -> bool {
+    match fs::remove_file(output) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            reporter.warn(Warning::ImageNotRemoved {
+                image: output.to_path_buf(),
+                reason: error.to_string(),
+            });
+            false
         }
-        None => None,
-    };
-    Ok(CreateReport {
-        size_mib: image_size_mb as u64,
-        fs_uuid,
-        tracking,
-        retired: retired.map(|retired| RetiredReport {
-            label: retired.label,
-            snapshot: retired.snapshot,
-            previous: retired.previous,
-        }),
-        warnings: reporter.into_warnings(),
-    })
+    }
 }
 
 /// Moves the builder's buffered warnings into the reporter, so a live
@@ -613,6 +699,25 @@ fn builder_failure(error: anyhow::Error) -> Error {
     match error.downcast::<Error>() {
         Ok(error) => error,
         Err(error) => Error::Internal(error),
+    }
+}
+
+/// Maps a failure to start the OCI worker or run one of its jobs: a
+/// startup failure is a local resource failure ([`Error::Io`]); a worker
+/// that stopped or panicked is internal.
+fn oci_worker_failure(error: oci::RunError) -> Error {
+    match error {
+        oci::RunError::Runtime(source) => oci_runtime_failure(source),
+        oci::RunError::Work(error) => Error::Internal(error),
+    }
+}
+
+/// The runtime the OCI work needs could not start: a local resource
+/// failure, not an image or network one, so it stays [`Error::Io`].
+fn oci_runtime_failure(source: std::io::Error) -> Error {
+    Error::Io {
+        context: "cannot start the runtime that pulls the base image".to_owned(),
+        source,
     }
 }
 
@@ -669,17 +774,7 @@ fn finish_or_warn(
             // the refs that cleanup could not delete, which the error's
             // `leftover_refs` names. A removal that fails is a warning of
             // its own rather than a second cause pointing the wrong way.
-            let image_removed = match fs::remove_file(output) {
-                Ok(()) => true,
-                Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => true,
-                Err(remove_error) => {
-                    reporter.warn(Warning::ImageNotRemoved {
-                        image: output.to_path_buf(),
-                        reason: remove_error.to_string(),
-                    });
-                    false
-                }
-            };
+            let image_removed = remove_failed_image(output, reporter);
             let error = match error {
                 Error::TrackingFailed {
                     leftover_refs,
@@ -1137,6 +1232,9 @@ mod tests {
     #[test]
     fn the_public_options_are_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
+        fn assert_send<T: Send>() {}
+        // The OCI import closure hands the builder to the scoped thread.
+        assert_send::<Ext4ImageBuilder>();
         assert_send_sync::<CreateOptions>();
         assert_send_sync::<TrackingOptions>();
         assert_send_sync::<ReplacePolicy>();
@@ -1191,6 +1289,54 @@ mod tests {
         );
         // The report keeps exactly what the callbacks observed.
         assert_eq!(report.warnings, warnings);
+    }
+
+    #[test]
+    fn a_create_with_a_base_image_runs_inside_an_async_context() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("out.img");
+        let options = CreateOptions {
+            base: Some(BaseImage::Registry("Not A Valid Reference!".to_owned())),
+            size_mib: Some(16),
+            ..Default::default()
+        };
+
+        // An embedder with its own runtime calls the library from inside it.
+        // Starting another runtime there would panic, so the OCI work has to
+        // run on the library's own scoped thread. Resolution still fails
+        // offline, before the image is written.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let error = runtime
+            .block_on(async { create(&output, &options) })
+            .expect_err("an invalid registry reference cannot resolve");
+        assert!(matches!(error, Error::Oci(_)), "{error:?}");
+        assert!(!output.exists(), "resolution precedes the image write");
+    }
+
+    #[test]
+    fn an_import_that_fails_after_the_output_was_created_removes_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("big.bin");
+        // Larger than a 16 MiB image can hold, so the import runs out of
+        // space after `new_file` truncated the output.
+        std::fs::write(&source, vec![0xa5u8; 32 << 20]).unwrap();
+        let output = directory.path().join("out.img");
+        std::fs::write(&output, b"the old image").unwrap();
+        let options = CreateOptions {
+            host_paths: vec![HostPath::new(&source, "/opt")],
+            size_mib: Some(16),
+            ..Default::default()
+        };
+
+        let error = create(&output, &options).expect_err("the file cannot fit");
+        assert!(matches!(error, Error::NoSpace), "{error:?}");
+        assert!(
+            !output.exists(),
+            "a half-built image must not be left where the old one was"
+        );
     }
 
     fn options_for(source: &Path, target: &str, allow_untracked: bool) -> CreateOptions {
