@@ -26,7 +26,7 @@ use std::{
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 /// Whether git is available, once per test binary.
@@ -3078,7 +3078,10 @@ fn capture_leaves_the_host_state_untouched_and_takes_every_change() {
     // The host state as it stands before the capture: this is what must
     // survive it byte for byte.
     let index_before = fs::read(&index_path).unwrap();
-    let refs_before = git_stdout(&fixture.repo, &["for-each-ref", "--format=%(refname)"]);
+    let refs_before = git_stdout(
+        &fixture.repo,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
     let tree_before = working_tree(&fixture.repo);
     let wip = capture(&fixture.repo, &CaptureOptions::default());
 
@@ -3090,7 +3093,10 @@ fn capture_leaves_the_host_state_untouched_and_takes_every_change() {
     assert!(!index_path.with_extension("lock").exists());
     assert!(!fixture.repo.join(".git/index.lock").exists());
     assert_eq!(
-        git_stdout(&fixture.repo, &["for-each-ref", "--format=%(refname)"]),
+        git_stdout(
+            &fixture.repo,
+            &["for-each-ref", "--format=%(refname) %(objectname)"]
+        ),
         refs_before,
         "no ref moves"
     );
@@ -3503,6 +3509,71 @@ fn one_failed_repository_leaves_the_other_rebased() {
     assert_eq!(record(&second.root), by_root(&second.root));
 }
 
+/// A rebase between a first snapshot's build and its publish must not
+/// leave `head` on a commit parented on the old base. The publish verifies
+/// `base`, so the snapshot loses and reports `Concurrent`.
+#[test]
+fn a_first_snapshot_racing_a_rebase_reports_concurrent() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = fixture.image("out.img");
+    let created = create_tracked_via_api(&fixture.repo, &image);
+    let tracking = created.tracking.expect("the create is tracked");
+    let base = tracking.repos[0].base_commit.clone();
+
+    // The image edit makes the snapshot build a commit of its own, so it
+    // reaches the publish step instead of stopping at `no_changes`.
+    let edited = fixture.directory.path().join("edited.txt");
+    fs::write(&edited, "agent\n").unwrap();
+    edit_ok(&image, &["write", &arg(&edited), "/opt/repo/a.txt"]);
+
+    fs::write(fixture.repo.join("a.txt"), "host\n").unwrap();
+    let wip = capture(&fixture.repo, &CaptureOptions::default());
+    let rebase_image = image.clone();
+    let label = tracking.label.clone();
+    let root = wip.root.clone();
+    let new_base = wip.commit.clone();
+    let dirty = wip.dirty;
+    let expected = base.clone();
+    let after_build = Arc::new(move || {
+        api::rebase(
+            &rebase_image,
+            &RebaseOptions {
+                label: label.clone(),
+                targets: vec![RebaseTarget {
+                    root: root.clone(),
+                    new_base: new_base.clone(),
+                    dirty,
+                    expected_base: expected.clone(),
+                }],
+                unix_time: Some(1_700_000_000),
+                events: None,
+            },
+        )
+        .expect("the racing rebase succeeds");
+    });
+
+    let snap = api::snapshot(
+        &image,
+        &SnapshotOptions {
+            after_build: Some(after_build),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        snap.repos[0].outcome,
+        RepoOutcome::Concurrent,
+        "a first snapshot must not publish on the retired base: {:?}",
+        snap.repos[0].outcome
+    );
+    assert_eq!(head_sha(&fixture.repo, "out"), None, "no head is created");
+    assert_eq!(base_sha(&fixture.repo, "out"), wip.commit);
+}
+
 /// The invariant everything else exists to protect: a guest tree whose
 /// content equals the capture's tree snapshots to no changes against a
 /// base of the capture. Run with `core.autocrlf` unset and `true`.
@@ -3513,11 +3584,18 @@ fn a_captured_working_tree_snapshots_to_no_changes_against_itself() {
     }
     for autocrlf in [None, Some("true")] {
         let fixture = fixture(&[
-            (".gitattributes", "*.tmp text eol=lf\n"),
+            (
+                ".gitattributes",
+                "*.tmp text eol=lf\n*.crlf text eol=crlf\n*.bin binary\n",
+            ),
             (".gitignore", "ignored.log\n"),
             ("modified.txt", "old\n"),
             ("deleted.txt", "gone\n"),
             ("crlf.tmp", "a\r\nb\r\n"),
+            // Committed with autocrlf=false, so HEAD itself stores CRLF.
+            ("head-crlf.txt", "a\r\nb\r\n"),
+            ("crlfattr.crlf", "a\r\nb\r\n"),
+            ("data.bin", "bin\r\ncontent\x00\n"),
         ]);
         if let Some(value) = autocrlf {
             git_ok(&fixture.repo, &["config", "core.autocrlf", value]);
@@ -3527,9 +3605,51 @@ fn a_captured_working_tree_snapshots_to_no_changes_against_itself() {
         fs::remove_file(fixture.repo.join("deleted.txt")).unwrap();
         fs::write(fixture.repo.join("added.txt"), "added\r\nline\r\n").unwrap();
         fs::write(fixture.repo.join("crlf.tmp"), "x\r\ny\r\n").unwrap();
+        fs::write(fixture.repo.join("crlfattr.crlf"), "x\r\ny\r\n").unwrap();
+        fs::write(fixture.repo.join("data.bin"), b"x\r\ny\x00\n").unwrap();
         fs::write(fixture.repo.join("ignored.log"), "ignored\n").unwrap();
+        // Stage an LF blob for a file whose HEAD blob has CRLF: git's `add`
+        // would read the index while create/snapshot read HEAD, so this is
+        // exactly the case the capture has to pin down.
+        let lf_blob = {
+            let mut child = Command::new("git")
+                .arg("-C")
+                .arg(&fixture.repo)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(b"a\nb\n").unwrap();
+            String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout)
+                .trim()
+                .to_owned()
+        };
+        git_ok(
+            &fixture.repo,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("100644,{lf_blob},head-crlf.txt"),
+            ],
+        );
+        fs::write(fixture.repo.join("head-crlf.txt"), "x\r\ny\r\n").unwrap();
 
         let wip = capture(&fixture.repo, &CaptureOptions::default());
+        assert!(
+            wip.changed
+                .iter()
+                .all(|change| change.path != "ignored.log"),
+            "autocrlf={autocrlf:?}: ignored files never enter the capture"
+        );
+        let wip_tree = git_stdout(
+            &fixture.repo,
+            &["ls-tree", "-r", "--name-only", &wip.commit],
+        );
+        assert!(
+            !wip_tree.lines().any(|line| line == "ignored.log"),
+            "autocrlf={autocrlf:?}: ignored files are not in the tree: {wip_tree}"
+        );
         let image = fixture.image("out.img");
         let created = create_tracked_via_api(&fixture.repo, &image);
         let tracking = created.tracking.expect("the create is tracked");
@@ -3551,6 +3671,11 @@ fn a_captured_working_tree_snapshots_to_no_changes_against_itself() {
             RepoOutcome::NoChanges,
             "autocrlf={autocrlf:?}: {:?} {:?}",
             snap.repos[0].notes,
+            snap.repos[0].details
+        );
+        assert!(
+            snap.repos[0].details.ignored >= 1,
+            "autocrlf={autocrlf:?}: the image's ignored file must be excluded, not reported: {:?}",
             snap.repos[0].details
         );
 

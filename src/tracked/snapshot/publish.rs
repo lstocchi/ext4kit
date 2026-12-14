@@ -44,7 +44,9 @@ pub enum RepoOutcome {
     /// The image held the same tree as the previous head, so nothing was
     /// written and no ref moved.
     NoChanges,
-    /// Another run moved `head` while this one was building.
+    /// Another run moved `head` while this one was building, or a rebase
+    /// moved `base` (including the first-snapshot case, where no `head`
+    /// exists to lose the race).
     Concurrent,
     /// The snapshot was refused or could not be built.
     Failed(RepoFailure),
@@ -465,12 +467,14 @@ pub(crate) fn snapshot_repo(
         }
     }
 
-    // One compare-and-swap: `create` for a first snapshot, `update` with
-    // the expected old value once `head` exists. A concurrent mover makes
-    // the command fail, which is the concurrency signal, not an error.
+    // One transaction, so a rebase that moves `base` between the read and
+    // the move makes the snapshot lose instead of publishing a chain whose
+    // head does not descend from its base. `verify base` is what catches
+    // the first-snapshot case, where there is no `head` to compare against;
+    // `create`/`update` is the compare-and-swap on `head`.
     let command = match &head_at_start {
-        Some(old) => format!("update {head} {new} {old}\n"),
-        None => format!("create {head} {new}\n"),
+        Some(old) => format!("verify {base} {base_sha}\nupdate {head} {new} {old}\n"),
+        None => format!("verify {base} {base_sha}\ncreate {head} {new}\n"),
     };
     match repo.update_ref_stdin(&command) {
         Ok(()) => {
@@ -486,7 +490,7 @@ pub(crate) fn snapshot_repo(
             ))
         }
         Err(error) => {
-            let current = repo
+            let current_head = repo
                 .rev_parse_optional(&head)
                 .with_context(|| {
                     format!(
@@ -495,7 +499,17 @@ pub(crate) fn snapshot_repo(
                     )
                 })
                 .map_err(git_failure)?;
-            if current != head_at_start {
+            let current_base = repo
+                .rev_parse_optional(&base)
+                .with_context(|| {
+                    format!(
+                        "the update of {head} failed ({error:#}) and the current value of \
+                         {base} could not be read"
+                    )
+                })
+                .map_err(git_failure)?;
+            let base_moved = current_base.as_deref() != Some(base_sha.as_str());
+            if current_head != head_at_start || base_moved {
                 phases.publish = publish_started.elapsed();
                 Ok(report(
                     RepoOutcome::Concurrent,

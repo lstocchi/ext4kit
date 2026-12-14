@@ -99,7 +99,7 @@ callback runs, and the journal-less stability pass runs:
 | the wrapper's `before_publish` hook returned false | `BeforePublish` | refuse; `--allow-unstable` publishes and records the gate |
 | `EXT2_ERROR_FS` set (the kernel found an error) | warning only | publish, with the e2fsck remedy in the notes and JSON report |
 | free counters disagree with the bitmaps | none | publish; e2fsck fixes the counters, the snapshot reads inodes only |
-| `head` moved between the build and the compare-and-swap | `Concurrent` | nothing published; the run exits non-zero |
+| `head` moved, or `base` moved (a rebase), between the build and the publish transaction | `Concurrent` | nothing published; the run exits non-zero |
 
 `BeforePublish` is not a CLI flag: it is the library's
 `SnapshotOptions::before_publish` callback, which a wrapper uses to
@@ -257,16 +257,21 @@ any commit is written.
 `new_base` the label's `base`, moves the old `base` (and `head`, when it
 exists) to `refs/ext4kit/<label>/previous/<unix-ts>/`, deletes `head`, and
 rewrites the sidecar once with the new `base_commit` and
-`dirty_at_create`. It never opens the image — only the sidecar and the
-repositories are read — so it works while the VM holds the image. Each
-repository is updated in one `update-ref --stdin` transaction:
-`update base <new> <expected_base>` both verifies the caller's view and
-moves the ref, and a base that moved fails that repository with
-`RebaseFailure::BaseMoved` without touching it. After the rebase the
-label looks exactly like a fresh `create`: `base` only, and the first
-snapshot creates `head` again. `pending/` is left alone, so a snapshot
-racing the rebase loses its compare-and-swap on `head` and reports
-`concurrent` rather than publishing on top of the new base.
+`dirty_at_create`. The resolved commit id is stored, so a short
+`new_base` prefix never reaches a ref or the sidecar. It never opens the
+image — only the sidecar and the repositories are read — so it works
+while the VM holds the image. Each repository is updated in one
+`update-ref --stdin` transaction: `update base <new> <expected_base>`
+both verifies the caller's view and moves the ref, and a base that moved
+fails that repository with `RebaseFailure::BaseMoved` without touching
+it. A checkout that is gone or is no longer a repository is
+`RebaseFailure::RepositoryMissing` for that repository. After the rebase
+the label looks exactly like a fresh `create`: `base` only, and the
+first snapshot creates `head` again. `pending/` is left alone, and a
+snapshot's publish transaction verifies `base` as well as
+compare-and-swapping `head`, so a snapshot racing the rebase — including
+a first snapshot with no `head` — reports `concurrent` rather than
+publishing on top of the new base.
 
 Run-level refusals happen before any ref moves: a sidecar label
 mismatch, a root the sidecar does not track, an `include_ignored` baseline
@@ -283,9 +288,13 @@ mismatch later shows up as fake agent work in a diff. The invariant is:
 > changes against a base of `wip`.
 
 Capture goes through `git add`, while `create` and `snapshot` use
-ext4kit's own mirror of git's conversion rules; the end-to-end tests run
-the invariant with `core.autocrlf` unset and with `core.autocrlf=true`,
-plus `eol=` attributes, CRLF content, deletions and ignored files.
+ext4kit's own mirror of git's conversion rules. To keep the eol reference
+the same, the temporary index is first reset to `HEAD`'s blobs, so git's
+`text=auto` decision reads the same tree `create` and `snapshot` read,
+not whatever the user happened to stage. The end-to-end tests run the
+invariant with `core.autocrlf` unset and with `core.autocrlf=true`, plus
+`eol=` attributes, a file whose `HEAD` blob has CRLF, binary content,
+deletions and ignored files.
 
 ## Labels
 

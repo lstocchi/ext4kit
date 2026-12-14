@@ -21,6 +21,7 @@ use super::{
     names::{self, NameClass},
     normalize_host_path,
     refs::{self, TrackedRefs},
+    same_repository,
     sidecar::Sidecar,
     unix_now,
 };
@@ -126,7 +127,24 @@ pub fn capture_working_tree(repo: &Path, options: &CaptureOptions) -> Result<Wip
     }
     let reporter = Reporter::new(options.events.clone());
     reporter.phase(Phase::Scanning);
-    let repo = Repo::at(repo);
+    // A capture covers the whole checkout, and every path it reports is
+    // repository-relative. Refuse a subdirectory instead of silently
+    // capturing only its contents.
+    let given = Repo::at(repo);
+    let Some(toplevel) = given.toplevel().map_err(capture_error)? else {
+        return Err(Error::InvalidInput(format!(
+            "{} is not inside a git working tree",
+            given.root.display()
+        )));
+    };
+    if !same_repository(&given.root.to_string_lossy(), &toplevel.to_string_lossy()) {
+        return Err(Error::InvalidInput(format!(
+            "a working-tree capture needs the repository root {}, but was given {}",
+            toplevel.display(),
+            given.root.display()
+        )));
+    }
+    let repo = Repo::at(toplevel);
     let root = normalize_host_path(&repo.root);
     let index = repo.index_path().map_err(capture_error)?;
     let temp = TempIndex::new(&index).map_err(|source| Error::Io {
@@ -188,6 +206,13 @@ pub fn capture_working_tree(repo: &Path, options: &CaptureOptions) -> Result<Wip
         }
     }
 
+    // `git add` reads the CRLF state of the index entry to decide whether
+    // `text=auto`/`autocrlf` converts a file, while `create` and `snapshot`
+    // read the fixed `HEAD`/`base^` tree. Reset the temporary index to
+    // HEAD's blobs first, so both implementations see the same reference;
+    // `add -A` then re-stages the working-tree content. Unchanged entries
+    // keep their stat cache.
+    reset_index_to_head(&repo, temp.path(), &head_non_trees).map_err(capture_error)?;
     repo.add_all(temp.path(), &excluded)
         .map_err(capture_error)?;
     repo.remove_index_entries(temp.path(), &drop_oversized)
@@ -351,10 +376,12 @@ impl std::error::Error for RebaseFailure {}
 /// undo the repositories that rebased; publication is not atomic across
 /// repositories, exactly as for a snapshot.
 ///
-/// A snapshot running at the same time publishes with a compare-and-swap
-/// on `head`; the rebase deletes `head` with its verified old value, so
-/// that swap fails and the snapshot reports `Concurrent` instead of
-/// publishing on top of the new base. `pending/` is left alone.
+/// A snapshot running at the same time publishes in one transaction that
+/// verifies `base` and compare-and-swaps `head`; the rebase moves the base
+/// and deletes `head` with its verified old value, so either check fails
+/// and the snapshot reports `Concurrent` instead of publishing a chain on
+/// top of the new base. That covers a first snapshot too, where there is
+/// no `head` to lose the race. `pending/` is left alone.
 ///
 /// **Blocking.** The call is synchronous and runs git on the calling
 /// thread.
@@ -385,14 +412,16 @@ pub fn rebase(image: &Path, options: &RebaseOptions) -> Result<RebaseReport, Err
         return Err(Error::GitUnavailable);
     }
     // Validate every new base before the first transaction: a bad capture
-    // must not leave half the repositories rebased.
+    // must not leave half the repositories rebased. A checkout that exists
+    // as a directory but is no longer a repository is a per-repository
+    // failure, not a validation error.
+    let mut resolved_bases: Vec<Option<String>> = Vec::with_capacity(options.targets.len());
     for target in &options.targets {
-        if !Path::new(&target.root).is_dir() {
-            // Reported per repository; there is nothing to validate
-            // against a missing checkout.
+        if !checkout_exists(&target.root) {
+            resolved_bases.push(None);
             continue;
         }
-        validate_new_base(&Repo::at(&target.root), target)?;
+        resolved_bases.push(Some(validate_new_base(&Repo::at(&target.root), target)?));
     }
 
     reporter.phase(Phase::Publishing);
@@ -400,25 +429,26 @@ pub fn rebase(image: &Path, options: &RebaseOptions) -> Result<RebaseReport, Err
     let timestamp = options.unix_time.unwrap_or_else(unix_now);
     let mut repos = Vec::with_capacity(options.targets.len());
     let mut any_rebased = false;
-    for target in &options.targets {
-        let outcome = if Path::new(&target.root).is_dir() {
-            match rebase_one(&Repo::at(&target.root), &refs, target, timestamp) {
-                Ok(previous) => {
-                    if let Some(record) = sidecar
-                        .repos
-                        .iter_mut()
-                        .find(|record| record.root == target.root)
-                    {
-                        record.base_commit = target.new_base.clone();
-                        record.dirty_at_create = target.dirty;
+    for (target, new_base) in options.targets.iter().zip(&resolved_bases) {
+        let outcome = match new_base {
+            Some(new_base) if checkout_exists(&target.root) => {
+                match rebase_one(&Repo::at(&target.root), &refs, target, new_base, timestamp) {
+                    Ok(previous) => {
+                        if let Some(record) = sidecar
+                            .repos
+                            .iter_mut()
+                            .find(|record| record.root == target.root)
+                        {
+                            record.base_commit = new_base.clone();
+                            record.dirty_at_create = target.dirty;
+                        }
+                        any_rebased = true;
+                        RebaseOutcome::Rebased { previous }
                     }
-                    any_rebased = true;
-                    RebaseOutcome::Rebased { previous }
+                    Err(failure) => RebaseOutcome::Failed(failure),
                 }
-                Err(failure) => RebaseOutcome::Failed(failure),
             }
-        } else {
-            RebaseOutcome::Failed(RebaseFailure::RepositoryMissing)
+            _ => RebaseOutcome::Failed(RebaseFailure::RepositoryMissing),
         };
         repos.push(RepoRebase {
             root: target.root.clone(),
@@ -443,25 +473,27 @@ pub fn rebase(image: &Path, options: &RebaseOptions) -> Result<RebaseReport, Err
     })
 }
 
-/// Validates one target's base: a commit object with at most one parent.
-fn validate_new_base(repo: &Repo, target: &RebaseTarget) -> Result<(), Error> {
+/// Validates one target's base and returns the full commit id it resolves
+/// to: a commit object with at most one parent. The caller stores the
+/// resolved id, so a short prefix never reaches a ref or the sidecar.
+fn validate_new_base(repo: &Repo, target: &RebaseTarget) -> Result<String, Error> {
     if target.new_base.is_empty()
         || target.new_base.len() > 64
         || !target.new_base.chars().all(|c| c.is_ascii_hexdigit())
     {
         return Err(bad_base(target, "it is not a commit id"));
     }
-    match repo.rev_parse_optional(&format!("{}^{{commit}}", target.new_base)) {
-        Ok(Some(_)) => {}
+    let commit = match repo.rev_parse_optional(&format!("{}^{{commit}}", target.new_base)) {
+        Ok(Some(commit)) => commit,
         Ok(None) => return Err(bad_base(target, "no such commit exists in the repository")),
         Err(error) => {
             return Err(Error::Internal(
                 error.context("cannot validate the new base"),
             ));
         }
-    }
-    let parents = repo.parents(&target.new_base).map_err(|error| {
-        Error::Internal(error.context(format!("cannot read the parents of {}", target.new_base)))
+    };
+    let parents = repo.parents(&commit).map_err(|error| {
+        Error::Internal(error.context(format!("cannot read the parents of {commit}")))
     })?;
     if parents.len() > 1 {
         return Err(bad_base(
@@ -472,7 +504,22 @@ fn validate_new_base(repo: &Repo, target: &RebaseTarget) -> Result<(), Error> {
             ),
         ));
     }
-    Ok(())
+    Ok(commit)
+}
+
+/// Whether `root` is the work-tree root of an existing repository. A
+/// directory that is gone, or whose `.git` is gone and that no longer
+/// belongs to a work tree, is a missing checkout rather than a run-level
+/// failure. A subdirectory of another repository is not the recorded root
+/// and is treated the same way.
+fn checkout_exists(root: &str) -> bool {
+    if !Path::new(root).is_dir() {
+        return false;
+    }
+    match Repo::at(root).toplevel() {
+        Ok(Some(toplevel)) => same_repository(root, &toplevel.to_string_lossy()),
+        _ => false,
+    }
 }
 
 fn bad_base(target: &RebaseTarget, reason: &str) -> Error {
@@ -489,6 +536,7 @@ fn rebase_one(
     repo: &Repo,
     refs: &TrackedRefs,
     target: &RebaseTarget,
+    new_base: &str,
     timestamp: u64,
 ) -> Result<Vec<(String, String)>, RebaseFailure> {
     let head = repo.rev_parse_optional(&refs.head).map_err(git_failure)?;
@@ -502,7 +550,7 @@ fn rebase_one(
     // of an occupied generation fails the whole transaction.
     let mut transaction = format!(
         "update {} {} {}\n",
-        refs.base, target.new_base, target.expected_base
+        refs.base, new_base, target.expected_base
     );
     transaction.push_str(&retire);
     if let Some(head) = &head {
@@ -552,6 +600,55 @@ fn captures_content(entry: &StatusEntry) -> bool {
     // HEAD: a staged addition or modification has an unchanged working
     // tree, but `add -A` still keeps the staged blob.
     entry.index != b' ' || entry.worktree != b' '
+}
+
+/// Makes the temporary index's tracked entries equal HEAD's blobs, keeping
+/// the stat cache for entries that already match. This pins git's eol
+/// reference to `HEAD`, the tree `create` and `snapshot` normalize against,
+/// instead of whatever the user happened to stage. `add -A` then stages the
+/// working-tree content again, so no change is lost.
+fn reset_index_to_head(
+    repo: &Repo,
+    index: &Path,
+    head_non_trees: &HashMap<Vec<u8>, &TreeEntry>,
+) -> AnyResult<()> {
+    let current = repo.index_entries(index)?;
+    let mut present: HashSet<Vec<u8>> = HashSet::new();
+    let mut updates = Vec::new();
+    let mut removes = Vec::new();
+    for entry in &current {
+        present.insert(entry.path.clone());
+        match head_non_trees.get(&entry.path) {
+            Some(head) if head.mode == entry.mode && head.sha == entry.sha => {}
+            Some(head) => updates.push(IndexEntry {
+                mode: head.mode.clone(),
+                sha: head.sha.clone(),
+                path: entry.path.clone(),
+            }),
+            None => removes.push(entry.path.clone()),
+        }
+    }
+    // A HEAD path the user staged away still has to supply the eol
+    // reference when `add -A` brings the working-tree file back. Entries
+    // the host cannot put in an index are left for the post-add probe.
+    for (path, head) in head_non_trees {
+        if present.contains(path) {
+            continue;
+        }
+        if matches!(
+            class_of(path, head.mode == "120000"),
+            NameClass::IncompatibleHost | NameClass::Corrupted | NameClass::NeverInTree
+        ) {
+            continue;
+        }
+        updates.push(IndexEntry {
+            mode: head.mode.clone(),
+            sha: head.sha.clone(),
+            path: path.clone(),
+        });
+    }
+    repo.remove_index_entries(index, &removes)?;
+    repo.update_index_entries(index, &updates)
 }
 
 /// Forces the index's gitlink entries to HEAD's: a submodule checkout that
@@ -722,7 +819,17 @@ impl TempIndex {
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         match fs::copy(source, &path) {
-            Ok(_) => {}
+            Ok(_) => {
+                // fs::copy does not carry the modification time on Unix,
+                // and git's racy check trusts it: a newer copy would let a
+                // same-size edit made in the last index's second slip past
+                // `add`. Keep the original time.
+                let modified = fs::metadata(source)?.modified()?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)?
+                    .set_modified(modified)?;
+            }
             // A repository with nothing staged yet has no index file;
             // git treats a missing `GIT_INDEX_FILE` as an empty index.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -789,6 +896,76 @@ mod tests {
         assert_eq!(repo.refs_with_prefix("refs/").unwrap(), refs_before);
         assert!(wip.dirty, "{wip:?}");
         assert_eq!(wip.head.as_deref(), repo.head_commit().unwrap().as_deref());
+    }
+
+    fn git_bytes(repo: &Path, args: &[&str]) -> Vec<u8> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    #[test]
+    fn capture_uses_heads_crlf_state_as_the_conversion_reference() {
+        let Some((_directory, repo)) = repo_fixture(&[("a.txt", "a\r\nb\r\n")]) else {
+            return;
+        };
+        // `repo_fixture` commits with autocrlf=false, so HEAD stores CRLF.
+        succeeds(&repo.root, &["config", "core.autocrlf", "true"]);
+        // Stage an LF blob: the index's CRLF state now disagrees with
+        // HEAD, which is where git's `add` and ext4kit would diverge.
+        let lf = {
+            let mut child = Command::new("git")
+                .arg("-C")
+                .arg(&repo.root)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(b"a\nb\n").unwrap();
+            String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout)
+                .trim()
+                .to_owned()
+        };
+        succeeds(
+            &repo.root,
+            &["update-index", "--cacheinfo", &format!("100644,{lf},a.txt")],
+        );
+        fs::write(repo.root.join("a.txt"), "x\r\ny\r\n").unwrap();
+
+        let wip = capture_working_tree(&repo.root, &CaptureOptions::default()).unwrap();
+
+        assert_eq!(
+            git_bytes(
+                &repo.root,
+                &["cat-file", "-p", &format!("{}:a.txt", wip.commit)]
+            ),
+            b"x\r\ny\r\n",
+            "HEAD's CRLF state decides the conversion, not the staged blob"
+        );
+    }
+
+    #[test]
+    fn capture_refuses_a_subdirectory_and_a_non_repository() {
+        let Some((_directory, repo)) = repo_fixture(&[("sub/a.txt", "a\n")]) else {
+            return;
+        };
+        let error =
+            capture_working_tree(&repo.root.join("sub"), &CaptureOptions::default()).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
+        let outside = tempfile::tempdir().unwrap();
+        let error = capture_working_tree(outside.path(), &CaptureOptions::default()).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
     }
 
     #[test]
@@ -933,7 +1110,9 @@ mod tests {
                 label: "out".to_owned(),
                 targets: vec![RebaseTarget {
                     root: normalize_host_path(&repo.root),
-                    new_base: wip.commit.clone(),
+                    // A short prefix is enough for the caller; the ref and
+                    // the sidecar must hold the resolved id.
+                    new_base: wip.commit[..12].to_owned(),
                     dirty: wip.dirty,
                     expected_base: head.clone(),
                 }],
@@ -999,9 +1178,46 @@ mod tests {
         assert_eq!(found.as_deref(), Some(head.as_str()));
         assert_eq!(
             repo.rev_parse_optional("refs/ext4kit/out/base").unwrap(),
-            Some(head),
+            Some(head.clone()),
             "the base is untouched"
         );
+        assert_eq!(
+            Sidecar::load(&image).unwrap().repos[0].base_commit,
+            head,
+            "the sidecar record is untouched"
+        );
+    }
+
+    #[test]
+    fn a_checkout_without_git_is_a_per_repository_failure() {
+        let Some((directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let head = repo.head_commit().unwrap().unwrap();
+        let image = directory.path().join("out.img");
+        write_sidecar(&image, &repo.root, &head);
+        create_base_ref(&repo, &head);
+        fs::remove_dir_all(repo.root.join(".git")).unwrap();
+
+        let report = rebase(
+            &image,
+            &RebaseOptions {
+                label: "out".to_owned(),
+                targets: vec![RebaseTarget {
+                    root: normalize_host_path(&repo.root),
+                    new_base: head.clone(),
+                    dirty: false,
+                    expected_base: head,
+                }],
+                unix_time: Some(1_700_000_000),
+                events: None,
+            },
+        )
+        .expect("a missing checkout does not fail the whole run");
+        assert!(matches!(
+            report.repos[0].outcome,
+            RebaseOutcome::Failed(RebaseFailure::RepositoryMissing)
+        ));
     }
 
     #[test]

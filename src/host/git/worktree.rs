@@ -69,6 +69,19 @@ impl Repo {
         })
     }
 
+    /// The work-tree root git resolves from this directory, or `None` when
+    /// it is not inside a work tree. A directory whose `.git` was removed
+    /// (and that is not itself inside another repository) answers `None`.
+    pub fn toplevel(&self) -> Result<Option<PathBuf>> {
+        let output = run(&self.root, &["rev-parse", "--show-toplevel"])?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(Some(PathBuf::from(
+            String::from_utf8_lossy(&output.stdout).trim_end_matches(['\r', '\n']),
+        )))
+    }
+
     /// `git status --porcelain -z -uall --no-renames`, read against
     /// `index`, the working tree's pending changes without writing
     /// anything. Untracked directories are expanded to their files so the
@@ -193,18 +206,29 @@ impl Repo {
     /// paths git must not touch, so an oversized blob never reaches the
     /// object store.
     pub fn add_all(&self, index: &Path, excludes: &[Vec<u8>]) -> Result<()> {
-        let mut command = git_command(&self.root, &["add", "-A", "--", "."]);
-        for path in excludes {
-            let mut spec = std::ffi::OsString::from(":(exclude,literal)");
-            spec.push(pathspec_component(path));
-            command.arg(spec);
+        if excludes.is_empty() {
+            let output = git_command(&self.root, &["add", "-A"])
+                .env("GIT_INDEX_FILE", index)
+                .output()
+                .map_err(|error| anyhow!("cannot run git add: {error}"))?;
+            expect_success(&output, "git add -A", &self.root)?;
+            return Ok(());
         }
-        let output = command
-            .env("GIT_INDEX_FILE", index)
-            .output()
-            .map_err(|error| anyhow!("cannot run git add: {error}"))?;
-        expect_success(&output, "git add -A", &self.root)?;
-        Ok(())
+        // The exclusions travel through stdin: a large tree can exceed the
+        // Windows command-line limit, and a raw path need not be UTF-8.
+        let mut pathspecs = Vec::new();
+        pathspecs.extend_from_slice(b".\0");
+        for path in excludes {
+            pathspecs.extend_from_slice(b":(exclude,literal)");
+            pathspecs.extend_from_slice(path);
+            pathspecs.push(0);
+        }
+        self.run_index_stdin(
+            &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            index,
+            &pathspecs,
+            "git add -A",
+        )
     }
 
     /// `git write-tree` against `index`.
@@ -312,21 +336,6 @@ impl Repo {
             });
         }
         Ok(changes)
-    }
-}
-
-/// A raw repository path as a git argument. On Unix the bytes survive
-/// unchanged; git for Windows prints UTF-8, which is what an argument
-/// carries there.
-fn pathspec_component(raw: &[u8]) -> std::ffi::OsString {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        std::ffi::OsString::from_vec(raw.to_vec())
-    }
-    #[cfg(not(unix))]
-    {
-        std::ffi::OsString::from(String::from_utf8_lossy(raw).into_owned())
     }
 }
 
