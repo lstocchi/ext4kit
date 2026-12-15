@@ -88,10 +88,11 @@ impl HostPath {
     ///
     /// `HostPath::at("C:/src", "/work/data")` imports the contents of
     /// `C:/src` at `/work/data`, and `HostPath::at("C:/a.txt",
-    /// "/work/a.txt")` places the file at `/work/a.txt`. Targeting `/`
-    /// has no last component, so it falls back to the source's basename
-    /// at the image root, exactly like [`HostPath::new`]. The target is
-    /// validated and normalized by [`create`] like [`HostPath::new`]'s.
+    /// "/work/a.txt")` places the file at `/work/a.txt`. The target must
+    /// name an entry below the image root: `/` is refused, because the root
+    /// is the filesystem itself (it holds `lost+found`), not an entry a
+    /// source can become. The target is validated and normalized by
+    /// [`create`] like [`HostPath::new`]'s.
     pub fn at(source: impl Into<PathBuf>, target: impl Into<String>) -> Self {
         Self {
             source: normalize_verbatim_path(source.into()),
@@ -848,7 +849,8 @@ fn tracking_report(finished: FinishedTracking) -> TrackingReport {
 /// One host addition, validated and resolved.
 struct Addition {
     source: PathBuf,
-    /// The source basename, which becomes the image entry name.
+    /// The image entry name: the source basename, or the exact target's
+    /// last component.
     name: String,
     /// The destination directory, normalized to an absolute image path.
     destination: String,
@@ -863,19 +865,25 @@ impl Addition {
         let source = normalize_verbatim_path(host_path.source.clone());
         validate_add_source(&source)?;
         let target = normalize_destination(&host_path.target)?;
-        let source_name = source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("additions validate their source name while parsing")
-            .to_owned();
+        let is_dir = fs::symlink_metadata(&source)
+            .map_err(|error| Error::Io {
+                context: format!("cannot inspect add source {}", source.display()),
+                source: error,
+            })?
+            .file_type()
+            .is_dir();
         // An exact target names the final path, so its last component is
         // the image entry name and its parent the destination directory.
-        // The image root alone carries no name, so the source's basename
-        // lands there, the same as `HostPath::new(source, "/")`.
-        let (destination, name) = if host_path.exact && target != "/" {
-            let (parent, name) = target
-                .rsplit_once('/')
-                .expect("a normalized absolute path that is not / has a separator");
+        // The image root has no name to give: it is the filesystem itself,
+        // already holding `lost+found`, so no source can land *as* it.
+        let (destination, name) = if host_path.exact {
+            let Some((parent, name)) = target.rsplit_once('/').filter(|(_, name)| !name.is_empty())
+            else {
+                return Err(Error::InvalidInput(format!(
+                    "an exact target must name an entry below the image root, not {target}: {}",
+                    source.display()
+                )));
+            };
             (
                 if parent.is_empty() {
                     "/".to_owned()
@@ -885,15 +893,13 @@ impl Addition {
                 name.to_owned(),
             )
         } else {
+            let source_name = source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("additions validate their source name while parsing")
+                .to_owned();
             (target, source_name)
         };
-        let is_dir = fs::symlink_metadata(&source)
-            .map_err(|error| Error::Io {
-                context: format!("cannot inspect add source {}", source.display()),
-                source: error,
-            })?
-            .file_type()
-            .is_dir();
         Ok(Self {
             source,
             name,
@@ -927,9 +933,19 @@ fn import_addition(
         }
         _ => {
             builder.remove_dir_entry(destination_parent, &addition.name)?;
+            // `name` is the entry the addition becomes: the source basename,
+            // or an exact target's last component, which may differ from it.
             match tree {
-                Some(tree) => builder.import_host_tree(destination_parent, tree)?,
-                None => builder.import_host_path_streaming(destination_parent, &addition.source)?,
+                Some(tree) => {
+                    builder.import_host_tree_named(destination_parent, &addition.name, tree)?;
+                }
+                None => {
+                    builder.import_host_path_streaming_named(
+                        destination_parent,
+                        &addition.name,
+                        &addition.source,
+                    )?;
+                }
             };
         }
     }
@@ -1633,9 +1649,159 @@ mod tests {
         assert_eq!(exact.name, "data");
         let nested = Addition::from_host_path(&HostPath::new(&source, "/work")).unwrap();
         assert_eq!(nested.target(), "/work/src");
-        // An exact root target falls back to the source's basename.
-        let root = Addition::from_host_path(&HostPath::at(&source, "/")).unwrap();
-        assert_eq!(root.target(), "/src");
+        // The image root is the filesystem, not an entry a source can be.
+        let root = Addition::from_host_path(&HostPath::at(&source, "/"));
+        assert!(matches!(root, Err(Error::InvalidInput(_))));
+    }
+
+    /// A source directory holding a file, a nested directory and a `.git`
+    /// directory, the shape a repository-root mapping imports.
+    fn repository_tree(directory: &Path) -> PathBuf {
+        let source = directory.join("repo");
+        fs::create_dir_all(source.join(".git/objects")).unwrap();
+        fs::create_dir_all(source.join("src")).unwrap();
+        fs::write(source.join("README.md"), "hi\n").unwrap();
+        fs::write(source.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(source.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        source
+    }
+
+    /// The names of `path`'s entries in `builder`.
+    fn entry_names(builder: &Ext4ImageBuilder, path: &str) -> HashSet<String> {
+        let directory = builder
+            .resolve_directory(path)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{path} is a directory"));
+        builder
+            .directory_entries(directory)
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    #[test]
+    fn an_exact_target_places_the_contents_at_the_target_path() {
+        // A fixed size imports by streaming; an estimated one pre-scans a
+        // host tree first. Both must name the entry after the target.
+        for size_mib in [Some(16), None] {
+            let directory = tempfile::tempdir().unwrap();
+            let source = repository_tree(directory.path());
+            let output = directory.path().join("out.img");
+            let options = CreateOptions {
+                host_paths: vec![HostPath::at(&source, "/work/data")],
+                size_mib,
+                ..Default::default()
+            };
+            create(&output, &options).unwrap();
+
+            let builder = Ext4ImageBuilder::open(&output).unwrap();
+            // The contents are at /work/data; no basename level was added.
+            assert_eq!(
+                entry_names(&builder, "/work/data"),
+                HashSet::from([".git".to_owned(), "README.md".to_owned(), "src".to_owned()]),
+                "size {size_mib:?}"
+            );
+            assert_eq!(
+                entry_names(&builder, "/work/data/src"),
+                HashSet::from(["lib.rs".to_owned()])
+            );
+            assert!(builder.resolve_directory("/work/repo").unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn an_exact_target_renames_a_file_source() {
+        for size_mib in [Some(16), None] {
+            let directory = tempfile::tempdir().unwrap();
+            let source = directory.path().join("a.txt");
+            fs::write(&source, "hi\n").unwrap();
+            let output = directory.path().join("out.img");
+            let options = CreateOptions {
+                host_paths: vec![HostPath::at(&source, "/work/renamed.txt")],
+                size_mib,
+                ..Default::default()
+            };
+            create(&output, &options).unwrap();
+
+            let builder = Ext4ImageBuilder::open(&output).unwrap();
+            assert_eq!(
+                entry_names(&builder, "/work"),
+                HashSet::from(["renamed.txt".to_owned()]),
+                "size {size_mib:?}"
+            );
+            let work = builder.resolve_directory("/work").unwrap().unwrap();
+            let file = builder
+                .lookup_dir_entry(work, "renamed.txt")
+                .unwrap()
+                .unwrap();
+            let mut content = Vec::new();
+            builder.read_file(file, &mut content).unwrap();
+            assert_eq!(content, b"hi\n");
+        }
+    }
+
+    #[test]
+    fn an_exact_target_merges_into_an_existing_directory() {
+        use crate::ext4::PosixMetadata;
+        use crate::ext4::test_support::fresh_builder;
+
+        // A base image can already hold the target directory: the addition
+        // merges into it, keeping its entries, rather than replacing it.
+        let directory = tempfile::tempdir().unwrap();
+        let source = repository_tree(directory.path());
+        let mut builder = fresh_builder().unwrap();
+        let meta = PosixMetadata::default();
+        let work = builder.mkdir(EXT4_ROOT_INO, "work", None).unwrap();
+        let data = builder.mkdir(work, "data", None).unwrap();
+        builder
+            .add_file(data, "NOTES.md", b"notes\n", &meta)
+            .unwrap();
+        let src = builder.mkdir(data, "src", None).unwrap();
+        builder
+            .add_file(src, "main.rs", b"fn main() {}\n", &meta)
+            .unwrap();
+
+        HostPath::at(&source, "/work/data")
+            .import_into(&mut builder, None)
+            .unwrap();
+
+        assert_eq!(
+            entry_names(&builder, "/work/data"),
+            HashSet::from([
+                ".git".to_owned(),
+                "README.md".to_owned(),
+                "NOTES.md".to_owned(),
+                "src".to_owned()
+            ])
+        );
+        assert_eq!(
+            entry_names(&builder, "/work/data/src"),
+            HashSet::from(["lib.rs".to_owned(), "main.rs".to_owned()])
+        );
+        assert!(builder.resolve_directory("/work/repo").unwrap().is_none());
+    }
+
+    #[test]
+    fn an_exact_root_target_is_refused_before_the_image_exists() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("a.txt");
+        fs::write(&file, "hi\n").unwrap();
+        for source in [repository_tree(directory.path()), file] {
+            let output = directory.path().join("out.img");
+            let options = CreateOptions {
+                host_paths: vec![HostPath::at(&source, "/")],
+                size_mib: Some(16),
+                ..Default::default()
+            };
+            let error = create(&output, &options).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
+            assert!(
+                error.to_string().contains("below the image root"),
+                "{error}"
+            );
+            assert!(!output.exists());
+        }
     }
 
     #[test]

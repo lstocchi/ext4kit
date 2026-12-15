@@ -207,7 +207,22 @@ impl Ext4ImageBuilder {
     /// Imports a previously scanned host tree without re-reading directory
     /// entries or host metadata.
     pub fn import_host_tree(&mut self, parent: u32, tree: &HostTree) -> Result<u32> {
-        self.import_host_tree_impl(parent, tree)
+        self.import_host_tree_impl(parent, tree, None)
+    }
+
+    /// Imports a previously scanned host tree at `parent`/`name`, ignoring
+    /// the source's own basename.
+    ///
+    /// This is what an exact image target needs: the target names the final
+    /// entry, which may differ from the host directory's name.
+    pub fn import_host_tree_named(
+        &mut self,
+        parent: u32,
+        name: &str,
+        tree: &HostTree,
+    ) -> Result<u32> {
+        Self::validate_name(name)?;
+        self.import_host_tree_impl(parent, tree, Some(name))
     }
 
     /// Imports a host path in one bounded dua-core traversal without first
@@ -218,7 +233,20 @@ impl Ext4ImageBuilder {
         parent: u32,
         source: impl AsRef<Path>,
     ) -> Result<u32> {
-        self.import_host_path_streaming_impl(parent, source.as_ref())
+        self.import_host_path_streaming_impl(parent, source.as_ref(), None)
+    }
+
+    /// Imports a host path in one bounded traversal at `parent`/`name`,
+    /// ignoring the source's own basename. The streaming counterpart of
+    /// [`Self::import_host_tree_named`].
+    pub fn import_host_path_streaming_named(
+        &mut self,
+        parent: u32,
+        name: &str,
+        source: impl AsRef<Path>,
+    ) -> Result<u32> {
+        Self::validate_name(name)?;
+        self.import_host_path_streaming_impl(parent, source.as_ref(), Some(name))
     }
 
     /// Merges a host directory into an existing ext4 directory.  Host entries
@@ -262,7 +290,12 @@ impl Ext4ImageBuilder {
         Ok(())
     }
 
-    fn import_host_path_streaming_impl(&mut self, parent: u32, source: &Path) -> Result<u32> {
+    fn import_host_path_streaming_impl(
+        &mut self,
+        parent: u32,
+        source: &Path,
+        root_name: Option<&str>,
+    ) -> Result<u32> {
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
         let walker = dua_core::walk(
             source,
@@ -281,15 +314,20 @@ impl Ext4ImageBuilder {
             let parent_inode = walked
                 .parent_directory_id
                 .map_or(parent, |id| directory_inodes[&id]);
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "host path name is not valid UTF-8 or is missing: {}",
-                        path.display()
-                    )
-                })?;
+            // Only the walked root can carry the caller's name: the target
+            // names the final entry, every descendant keeps its host name.
+            let name = match (walked.parent_directory_id, root_name) {
+                (None, Some(name)) => name,
+                _ => path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "host path name is not valid UTF-8 or is missing: {}",
+                            path.display()
+                        )
+                    })?,
+            };
             Self::validate_name(name)?;
 
             let file_type = if walked.file_type.is_dir() {
@@ -395,22 +433,32 @@ impl Ext4ImageBuilder {
         }
     }
 
-    fn import_host_tree_impl(&mut self, parent: u32, tree: &HostTree) -> Result<u32> {
+    fn import_host_tree_impl(
+        &mut self,
+        parent: u32,
+        tree: &HostTree,
+        root_name: Option<&str>,
+    ) -> Result<u32> {
         let mut ext4_inodes = Vec::with_capacity(tree.entries.len());
         for entry in &tree.entries {
             let parent_inode = entry
                 .parent_index
                 .map_or(parent, |index| ext4_inodes[index]);
-            let name = entry
-                .path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "host path name is not valid UTF-8 or is missing: {}",
-                        entry.path.display()
-                    )
-                })?;
+            // Only the tree's root can carry the caller's name: the target
+            // names the final entry, every descendant keeps its host name.
+            let name = match (entry.parent_index, root_name) {
+                (None, Some(name)) => name,
+                _ => entry
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "host path name is not valid UTF-8 or is missing: {}",
+                            entry.path.display()
+                        )
+                    })?,
+            };
             let host_meta = self.with_host_owner(entry.metadata.as_posix());
             let inode = if entry.file_type == HostFileType::Directory {
                 self.mkdir(parent_inode, name, Some(&host_meta))?
