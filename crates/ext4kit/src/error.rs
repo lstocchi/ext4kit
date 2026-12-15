@@ -11,7 +11,7 @@
 //! wrapper that already handles a snapshot's budget handles a capture's
 //! the same way; it pulls in no layer of its own.
 
-use crate::tracked::commit::BudgetExceeded;
+use crate::budget::BudgetExceeded;
 use std::{fmt, io, path::PathBuf};
 
 /// Why a snapshot must not be published.
@@ -226,7 +226,7 @@ pub enum Error {
     /// Tracking failed after the image was written. `leftover_refs` is
     /// empty when the cleanup could remove every ref this run created.
     /// `image_removed` says whether the image just written was removed;
-    /// when it is false an [`crate::tracked::events::Warning::ImageNotRemoved`]
+    /// when it is false an [`crate::events::Warning::ImageNotRemoved`]
     /// carries the reason.
     #[error("tracking failed")]
     TrackingFailed {
@@ -252,7 +252,7 @@ impl Error {
     /// Whether a fresh freeze and run may succeed without user input.
     ///
     /// The run-level refusals worth retrying are a lost freeze; per-repo
-    /// retries are [`crate::tracked::snapshot::RepoFailure::is_retryable`].
+    /// retries are `RepoFailure::is_retryable` in the snapshot API.
     pub fn is_retryable(&self) -> bool {
         matches!(self, Self::Refused(Gate::FreezeLost))
     }

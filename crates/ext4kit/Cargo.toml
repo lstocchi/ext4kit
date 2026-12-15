@@ -1,0 +1,49 @@
+[package]
+name = "ext4kit"
+description = "Build and edit ext4 filesystem images without Linux, and track their contents in git"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["oci", "tracked"]
+# Pulling and applying OCI base images. Without it, `BaseImage` and
+# `CreateOptions::base` do not exist, so an embedder that cannot use them
+# fails to compile instead of at run time.
+oci = [
+    "dep:bollard",
+    "dep:flate2",
+    "dep:futures-util",
+    "dep:oci-distribution",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:tar",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:zstd",
+]
+# Folder tracking: the sidecar, refs and git commits. Without it the
+# `tracked` module and the snapshot, sync, tracking-info and
+# tracking-option parts of the API do not exist.
+tracked = ["dep:serde_json"]
+
+[dependencies]
+anyhow.workspace = true
+bollard = { workspace = true, optional = true }
+dua-core.workspace = true
+flate2 = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+getrandom.workspace = true
+memmap2.workspace = true
+oci-distribution = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+zerocopy.workspace = true
+zstd = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

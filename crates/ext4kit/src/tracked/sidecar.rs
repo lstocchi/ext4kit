@@ -235,9 +235,7 @@ impl Sidecar {
 }
 
 /// Formats a filesystem UUID as lowercase hex, the sidecar's `image_uuid`.
-pub fn uuid_hex(uuid: &[u8; 16]) -> String {
-    uuid.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+pub use crate::ext4::reader::uuid_hex;
 
 /// Sanitizes a tracking label to a single ref-safe component, lower-cased:
 /// the loose-ref backend inherits NTFS and APFS case insensitivity, so

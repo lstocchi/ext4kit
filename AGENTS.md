@@ -18,15 +18,16 @@ on-disk change has to be verified with e2fsprogs (see [Verifying images](#verify
 
 ```sh
 cargo build
-cargo test --lib --bins          # unit tests, offline, well under a second
-cargo test --test cli            # end-to-end: builds images and runs e2fsck (~15 s)
-cargo test                       # both of the above
-cargo test --test oci -- --ignored  # --from tests; need network and Docker
-cargo test <name_substring>      # a single test
-cargo fmt                        # CI-style check: cargo fmt --check
-cargo clippy --all-targets       # must report zero warnings
-cargo run -- create --add <SRC>[:/DEST] [--from IMAGE] [--size MIB] out.img
-cargo run -- edit out.img <rm|mkdir|chmod|chown|add|write|cat|test|ln> ...
+cargo test --lib --bins                 # unit tests, offline, well under a second
+cargo test -p ext4kit-cli --test cli    # end-to-end: builds images and runs e2fsck (~15 s)
+cargo test                              # everything (all crates and test suites)
+cargo test -p ext4kit-cli --test oci -- --ignored  # --from tests; need network and Docker
+cargo test <name_substring>             # a single test
+cargo fmt                               # CI-style check: cargo fmt --check
+cargo clippy --all-targets              # must report zero warnings
+cargo check -p ext4kit --no-default-features  # the library without oci/tracked
+cargo run -p ext4kit-cli -- create --add <SRC>[:/DEST] [--from IMAGE] [--size MIB] out.img
+cargo run -p ext4kit-cli -- edit out.img <rm|mkdir|chmod|chown|add|write|cat|test|ln> ...
 bash scripts/verify-image.sh out.img ['debugfs request' ...]
 ```
 
@@ -44,6 +45,19 @@ well.
 
 ## Layout
 
+The repository is a Cargo workspace with two crates:
+
+- `crates/ext4kit`: the library and the public `api` facade. It has two
+  default-on features: `oci` (bollard, oci-distribution, tokio and the
+  other OCI crates) and `tracked` (the git-backed tracking layer).
+  Without `oci`, `BaseImage` and `CreateOptions::base` do not exist;
+  without `tracked`, the `tracked` module and the snapshot, sync,
+  tracking-info and tracking-option API do not exist. Keep both builds
+  (`--no-default-features` included) compiling.
+- `crates/ext4kit-cli`: the `ext4kit` binary, which owns `clap` and the
+  integration tests under `tests/`. It depends on the library with default
+  features.
+
 The library is layered; a module uses only the layers above it:
 
 1. `ext4::format`: the on-disk format as plain data and encodings, no builder.
@@ -55,29 +69,30 @@ The library is layered; a module uses only the layers above it:
 5. `tracked`: turning image state into git commits, reading the image only
    through `ext4::reader::ImageReader` and driving git through `host::git`.
 
-`main.rs` only parses arguments and orchestrates these.
+`crates/ext4kit-cli/src/main.rs` only parses arguments and orchestrates
+these.
 
 | Path | Responsibility |
 |------|----------------|
-| `src/ext4/format/mod.rs` | On-disk structs (`zerocopy`) and constants: `BLOCK_SIZE` = 4096, `INODE_SIZE` = 256, `BLOCKS_PER_GROUP`, inode numbers, file types |
-| `src/ext4/format/dirhash.rs`, `xattr.rs` | The half-MD4 directory hash; xattr name parsing, xattr block encoding (`encode_xattr_block`) and POSIX ACL conversion |
-| `src/ext4/mod.rs` | The `Ext4ImageBuilder` struct, `DiskData` (memory, mmap'd file or read-only copy-on-write), constructors, and the `test_support::fresh_builder()` fixture |
-| `src/ext4/layout.rs` | Block-group geometry, root and `lost+found`, serializing superblocks, descriptors, bitmaps and inode tables (`commit_metadata`, `write_to_file`) |
-| `src/ext4/open.rs` | `Ext4ImageBuilder::open` / `open_read_only` / `from_image`: load an existing ext4kit image, rejecting foreign features and inconsistent counters |
-| `src/ext4/allocation.rs` | Block and inode bitmaps: plan, commit and release blocks and inodes, free counts, `ensure_allocation_capacity` |
-| `src/ext4/inode.rs` | `PosixMetadata`, inode table access, mode/owner/metadata updates (`set_inode_mode`, `set_owner_recursive`), writing xattr blocks |
-| `src/ext4/extent.rs` | Reading and validating extent trees, writing them (`write_extent_tree`), the block runs an inode owns |
-| `src/ext4/directory.rs` | `mkdir`, dir-entry add/remove/lookup, recursive removal, directory growth, linear-directory cache |
-| `src/ext4/htree.rs` | Hashed (dx) directory indexes |
-| `src/ext4/file.rs`, `symlink.rs`, `special.rs` | Regular files (streamed from a `Read`, read back with `read_file`, rewritten in place with `replace_file_contents`), symlinks (fast < 60 bytes / slow), device nodes, FIFOs, sockets |
-| `src/vfs/resolve.rs` | Path resolution through symlinks, confined to the image root (`resolve_entry`, `resolve_directory`, `resolve_path`), and `ensure_directory` |
-| `src/vfs/edit.rs` | Path-level edits with coreutils semantics (`remove_path`, `make_directory`, `chmod_path`, `chown_path`, `write_path`, `test_path`, ...) behind `ext4kit edit` |
-| `src/host/` | Host directory import (`dua-core` walk) and sizing; `tree.rs` is the pre-scanned `HostTree` arena |
-| `src/host/git/` | The git machinery folder tracking drives: command hygiene and env scrubbing (`mod.rs`), `Repo`, tree listings, dirty paths and label refs (`repo.rs`), the check-attr batch and conversion routes (`attrs.rs`), git's eol/binary heuristics and the spool (`text.rs`), the `ExactLen` framing writer (`exact_len.rs`), the persistent check-ignore session (`check_ignore.rs`), cat-file/hash-object (`objects.rs`), the fast-import stream writer (`fast_import.rs`) |
-| `src/tracked/` | The tracked-folder layer, reading images only through `ext4::reader::ImageReader`: the sidecar (`sidecar.rs`), name classification (`names.rs`), the image walk (`scan.rs`), `refs.rs` (the only code that formats tracked ref names), `commit.rs`, which turns a scan into the base or head commit, `snapshot/` (`mod.rs` the run driver and its typed report, `publish.rs` the per-repository scratch ref and compare-and-swap, `gate.rs` the freeze/journal/stability gates, `report.rs` the JSON report), and `create.rs`, the create-time gates, repository discovery and retirement of old tracking |
-| `src/api/` | The wrapper-facing facade: `create.rs` (image creation and tracking baseline), `snapshot.rs` (snapshot and dry-run entry points), `inspect.rs` (`image_state`, `tracking_info`). Re-exports the typed reports and errors so a wrapper never reads the image, sidecar or ref layout itself |
-| `src/oci/` | Tar layer application with whiteouts (`mod.rs`), registry pulls (`remote.rs`), Docker/Podman engines (`local.rs`) |
-| `src/main.rs` | Thin clap CLI: argument parsing, sizing and orchestration only. Filesystem logic belongs in the library |
+| `crates/ext4kit/src/ext4/format/mod.rs` | On-disk structs (`zerocopy`) and constants: `BLOCK_SIZE` = 4096, `INODE_SIZE` = 256, `BLOCKS_PER_GROUP`, inode numbers, file types |
+| `crates/ext4kit/src/ext4/format/dirhash.rs`, `xattr.rs` | The half-MD4 directory hash; xattr name parsing, xattr block encoding (`encode_xattr_block`) and POSIX ACL conversion |
+| `crates/ext4kit/src/ext4/mod.rs` | The `Ext4ImageBuilder` struct, `DiskData` (memory, mmap'd file or read-only copy-on-write), constructors, and the `test_support::fresh_builder()` fixture |
+| `crates/ext4kit/src/ext4/layout.rs` | Block-group geometry, root and `lost+found`, serializing superblocks, descriptors, bitmaps and inode tables (`commit_metadata`, `write_to_file`) |
+| `crates/ext4kit/src/ext4/open.rs` | `Ext4ImageBuilder::open` / `open_read_only` / `from_image`: load an existing ext4kit image, rejecting foreign features and inconsistent counters |
+| `crates/ext4kit/src/ext4/allocation.rs` | Block and inode bitmaps: plan, commit and release blocks and inodes, free counts, `ensure_allocation_capacity` |
+| `crates/ext4kit/src/ext4/inode.rs` | `PosixMetadata`, inode table access, mode/owner/metadata updates (`set_inode_mode`, `set_owner_recursive`), writing xattr blocks |
+| `crates/ext4kit/src/ext4/extent.rs` | Reading and validating extent trees, writing them (`write_extent_tree`), the block runs an inode owns |
+| `crates/ext4kit/src/ext4/directory.rs` | `mkdir`, dir-entry add/remove/lookup, recursive removal, directory growth, linear-directory cache |
+| `crates/ext4kit/src/ext4/htree.rs` | Hashed (dx) directory indexes |
+| `crates/ext4kit/src/ext4/file.rs`, `symlink.rs`, `special.rs` | Regular files (streamed from a `Read`, read back with `read_file`, rewritten in place with `replace_file_contents`), symlinks (fast < 60 bytes / slow), device nodes, FIFOs, sockets |
+| `crates/ext4kit/src/vfs/resolve.rs` | Path resolution through symlinks, confined to the image root (`resolve_entry`, `resolve_directory`, `resolve_path`), and `ensure_directory` |
+| `crates/ext4kit/src/vfs/edit.rs` | Path-level edits with coreutils semantics (`remove_path`, `make_directory`, `chmod_path`, `chown_path`, `write_path`, `test_path`, ...) behind `ext4kit edit` |
+| `crates/ext4kit/src/host/` | Host directory import (`dua-core` walk) and sizing; `tree.rs` is the pre-scanned `HostTree` arena and `path.rs` the shared host-path normalization |
+| `crates/ext4kit/src/host/git/` | The git machinery folder tracking drives: command hygiene and env scrubbing (`mod.rs`), `Repo`, tree listings, dirty paths and label refs (`repo.rs`), the check-attr batch and conversion routes (`attrs.rs`), git's eol/binary heuristics and the spool (`text.rs`), the `ExactLen` framing writer (`exact_len.rs`), the persistent check-ignore session (`check_ignore.rs`), cat-file/hash-object (`objects.rs`), the fast-import stream writer (`fast_import.rs`) |
+| `crates/ext4kit/src/tracked/` | The tracked-folder layer, reading images only through `ext4::reader::ImageReader`: the sidecar (`sidecar.rs`), name classification (`names.rs`), the image walk (`scan.rs`), `refs.rs` (the only code that formats tracked ref names), `commit.rs`, which turns a scan into the base or head commit, `snapshot/` (`mod.rs` the run driver and its typed report, `publish.rs` the per-repository scratch ref and compare-and-swap, `gate.rs` the freeze/journal/stability gates, `report.rs` the JSON report), and `create.rs`, the create-time gates, repository discovery and retirement of old tracking |
+| `crates/ext4kit/src/api/` | The wrapper-facing facade: `create.rs` (image creation and tracking baseline), `snapshot.rs` (snapshot and dry-run entry points), `inspect.rs` (`image_state`, `tracking_info`). Re-exports the typed reports and errors so a wrapper never reads the image, sidecar or ref layout itself |
+| `crates/ext4kit/src/oci/` | Tar layer application with whiteouts (`mod.rs`), registry pulls (`remote.rs`), Docker/Podman engines (`local.rs`); gated by the `oci` feature |
+| `crates/ext4kit-cli/src/main.rs` | Thin clap CLI: argument parsing, sizing and orchestration only. Filesystem logic belongs in the library |
 
 See [docs/architecture.md](docs/architecture.md) for the two-pass and
 streaming import design.
@@ -120,10 +135,11 @@ streaming import design.
 ## Tests
 
 - Unit tests live in `#[cfg(test)] mod tests` beside the code.
-- End-to-end tests live in `tests/`. `cli.rs` runs the real binary on
-  generated host trees and checks every image with `e2fsck -fn` and
-  `debugfs`, using the helpers in `tests/common/mod.rs` (`create`, then
-  `Image::check` and `cat`/`stat`/`owner`/`list`). e2fsprogs is found
+- End-to-end tests live in `crates/ext4kit-cli/tests/`. `cli.rs` runs the
+  real binary on generated host trees and checks every image with
+  `e2fsck -fn` and `debugfs`, using the helpers in `tests/common/mod.rs`
+  (`create`, then `Image::check` and `cat`/`stat`/`owner`/`list`). e2fsprogs
+  is found
   natively or through WSL, like the verify script. When it is missing the
   checks are skipped with a note; CI sets `EXT4KIT_REQUIRE_E2FSPROGS=1` so
   they fail instead. `oci.rs` holds `#[ignore]`d `--from` tests that need
@@ -158,7 +174,7 @@ e2fsprogs, or you can set `EXT4KIT_WSL_DISTRO`.
 ```sh
 tmp=$(mktemp -d); command -v cygpath >/dev/null && tmp=$(cygpath -m "$tmp")  # Git Bash: C:/... paths
 mkdir -p "$tmp/src/sub" && echo hi > "$tmp/src/sub/a.txt"
-cargo run -q -- create --add "$tmp/src:/opt" "$tmp/out.img"
+cargo run -q -p ext4kit-cli -- create --add "$tmp/src:/opt" "$tmp/out.img"
 bash scripts/verify-image.sh "$tmp/out.img" 'ls -l /opt/src/sub' 'stat /opt/src/sub/a.txt'
 rm -rf "$tmp"
 ```

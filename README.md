@@ -11,7 +11,7 @@ The formatter supports files, directories, symlinks, special nodes, extents, POS
 ## Quick start
 
 ```powershell
-cargo run -- create --add C:\path\to\source:/etc output.img
+cargo run -p ext4kit-cli -- create --add C:\path\to\source:/etc output.img
 ```
 
 By default, ext4kit scans the additions first and calculates an image size. To
@@ -19,7 +19,7 @@ choose the image size yourself and import in a single streaming traversal, pass
 the size in MiB:
 
 ```powershell
-cargo run -- create --size 3200 --add C:\path\to\source:/etc output.img
+cargo run -p ext4kit-cli -- create --size 3200 --add C:\path\to\source:/etc output.img
 ```
 
 Both commands create `/etc/source` and import the contents of
@@ -38,7 +38,7 @@ into itself.
 Repeat `--add` to compose an image from several sources:
 
 ```powershell
-cargo run -- create --add C:\work\hosts:/etc --add C:\work\app:/opt output.img
+cargo run -p ext4kit-cli -- create --add C:\work\hosts:/etc --add C:\work\app:/opt output.img
 ```
 
 Use an image as the base filesystem with `--from`. An unqualified reference is
@@ -52,7 +52,7 @@ automatically from the image manifest (or the local engine's uncompressed image
 size); an explicit `--size` overrides that estimate:
 
 ```powershell
-cargo run -- create --from docker.io/library/alpine:latest `
+cargo run -p ext4kit-cli -- create --from docker.io/library/alpine:latest `
   --add C:\work\app:/opt output.img
 ```
 
@@ -62,7 +62,7 @@ To require a local Docker or Podman image, use the `docker-daemon:` or
 or Windows named pipes:
 
 ```powershell
-cargo run -- create --from docker-daemon:alpine:latest output.img
+cargo run -p ext4kit-cli -- create --from docker-daemon:alpine:latest output.img
 ```
 
 Files added from Windows have no POSIX owner and are created as `root:root`
@@ -79,7 +79,7 @@ on its own ownership (`/etc/shadow`, setuid binaries, service accounts).
 disk. It works with or without `--add` and `--from`:
 
 ```powershell
-cargo run -- create --chown 1000:1000 --root-owner 1000:1000 `
+cargo run -p ext4kit-cli -- create --chown 1000:1000 --root-owner 1000:1000 `
   --add C:\work\app:/home/test output.img
 ```
 
@@ -108,10 +108,10 @@ share a basename, and `--verbose` to print how long the baseline took to
 write.
 
 ```powershell
-cargo run -- create --track --add C:\work\repo:/opt output.img
+cargo run -p ext4kit-cli -- create --track --add C:\work\repo:/opt output.img
 # tracking baseline: refs/ext4kit/output/base -> <sha> in C:/work/repo
 # ... the agent works inside the VM ...
-cargo run -- snapshot output.img
+cargo run -p ext4kit-cli -- snapshot output.img
 ```
 
 `ext4kit snapshot` appends the image's current state to the label's chain on
@@ -141,12 +141,12 @@ action per call, so fix-ups that would otherwise need a Linux VM run as a
 plain script:
 
 ```powershell
-cargo run -- edit output.img rm -f /opt/app/.initialized
-cargo run -- edit output.img mkdir -p /sandbox
-cargo run -- edit output.img chown -R 1000:1000 /sandbox
-cargo run -- edit output.img cat /etc/passwd > passwd
-cargo run -- edit output.img write passwd /etc/passwd
-cargo run -- edit output.img test -x /bin/sh
+cargo run -p ext4kit-cli -- edit output.img rm -f /opt/app/.initialized
+cargo run -p ext4kit-cli -- edit output.img mkdir -p /sandbox
+cargo run -p ext4kit-cli -- edit output.img chown -R 1000:1000 /sandbox
+cargo run -p ext4kit-cli -- edit output.img cat /etc/passwd > passwd
+cargo run -p ext4kit-cli -- edit output.img write passwd /etc/passwd
+cargo run -p ext4kit-cli -- edit output.img test -x /bin/sh
 ```
 
 The actions are `rm`, `mkdir`, `chmod`, `chown`, `add`, `write`, `cat`,
@@ -183,15 +183,15 @@ directory's size, block count, and directory extents.
 ## Testing
 
 ```sh
-cargo test                           # unit tests plus end-to-end image tests
-cargo test --test oci -- --ignored   # --from tests (Docker Hub and a Docker engine)
+cargo test                                       # unit tests plus end-to-end image tests
+cargo test -p ext4kit-cli --test oci -- --ignored  # --from tests (Docker Hub and a Docker engine)
 ```
 
-The end-to-end tests in `tests/` run the CLI and check every image with
-`e2fsck` and `debugfs`. They find e2fsprogs on Linux, or through WSL on
-Windows, and skip those checks with a note when it is missing. CI
-(`.github/workflows/ci.yml`) runs the tests on Linux and Windows, and runs the
-`--from` tests on Linux.
+The end-to-end tests in `crates/ext4kit-cli/tests/` run the CLI and check
+every image with `e2fsck` and `debugfs`. They find e2fsprogs on Linux, or
+through WSL on Windows, and skip those checks with a note when it is missing.
+CI (`.github/workflows/ci.yml`) runs the tests on Linux and Windows, and runs
+the `--from` tests on Linux.
 
 ## Documentation
 

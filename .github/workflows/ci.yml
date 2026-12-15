@@ -26,6 +26,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets
+      # The library is embeddable without its optional layers; the API that
+      # needs them is compiled out, so these builds prove the split. Each
+      # feature alone is checked too, since a half-gated helper often
+      # compiles only with both on or both off. --all-targets includes the
+      # unit tests, whose helpers are gated the same way.
+      - run: cargo clippy -p ext4kit --all-targets --no-default-features
+      - run: cargo clippy -p ext4kit --all-targets --no-default-features --features oci
+      - run: cargo clippy -p ext4kit --all-targets --no-default-features --features tracked
       - run: bash scripts/check-library-silence.sh
 
   test:
@@ -54,7 +62,7 @@ jobs:
       - name: Unit tests
         run: cargo test --lib --bins
       - name: Integration tests
-        run: cargo test --test cli
+        run: cargo test -p ext4kit-cli --test cli
 
   oci:
     name: OCI integration tests
@@ -72,4 +80,4 @@ jobs:
       - name: Pull the base image into the Docker engine
         run: docker pull docker.io/library/alpine:3.20
       - name: OCI tests (registry and docker-daemon)
-        run: cargo test --test oci -- --ignored
+        run: cargo test -p ext4kit-cli --test oci -- --ignored

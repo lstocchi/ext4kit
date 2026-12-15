@@ -27,12 +27,12 @@ pub mod publish;
 pub mod report;
 
 use crate::error::{Error, UuidMismatch};
+use crate::events::{Events, Phase};
 use crate::ext4::reader::ImageReader;
 use crate::host::git::discover_repo;
 use crate::tracked::{
     Mapping,
     commit::{Budget, NoteSummary},
-    events::{Events, Phase},
     normalize_host_path,
     refs::TrackedRefs,
     same_repository,
