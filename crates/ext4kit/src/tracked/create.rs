@@ -12,13 +12,13 @@
 use super::{
     Mapping, MappingKind, canonical_normalized,
     commit::{self, BaseOptions},
-    events::{Reporter, Warning},
     normalize_host_path, refs, relative_to, same_repository,
     sidecar::{self, RepoRecord, Sidecar},
     snapshot::{self, RepoOutcome, SnapshotOptions},
     unix_now,
 };
 use crate::error::{Error, Gate, LeftoverRef};
+use crate::events::{Reporter, Warning};
 use crate::ext4::reader::ImageReader;
 use crate::host::git::{self, Repo};
 use anyhow::Result;
@@ -797,7 +797,7 @@ fn move_label_refs_to_previous(
 fn warn_refs_left_in_place(output: &Path, sidecar: &Sidecar, reporter: &mut Reporter) {
     reporter.warn(Warning::RefsLeftInPlace {
         image: output.to_path_buf(),
-        label: sidecar.label.clone(),
+        chain: refs::TrackedRefs::for_label(&sidecar.label).chain,
     });
 }
 

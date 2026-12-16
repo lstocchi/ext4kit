@@ -446,40 +446,10 @@ fn insert_largest(largest: &mut Vec<(String, u64)>, path: &str, size: u64) {
     largest.truncate(5);
 }
 
-/// The run's streaming budget is exhausted. Always terminal: a caller that
-/// carries per-path failures forward must stop the run on this error
-/// instead of recording it as one more failed path.
-///
-/// The largest contributors travel as data ([`BudgetExceeded::largest`]),
-/// so a wrapper can show them without parsing the display text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BudgetExceeded {
-    largest: Vec<(String, u64)>,
-}
-
-impl BudgetExceeded {
-    /// The five largest contributors, largest first, as `(path, bytes)`.
-    pub fn largest(&self) -> &[(String, u64)] {
-        &self.largest
-    }
-}
-
-impl std::fmt::Display for BudgetExceeded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let largest = self
-            .largest
-            .iter()
-            .map(|(path, size)| format!("{} ({size} bytes)", names::escape_display(path)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        write!(
-            f,
-            "the run would stream more than its byte budget: {largest}"
-        )
-    }
-}
-
-impl std::error::Error for BudgetExceeded {}
+/// The run's streaming-budget failure. Defined outside the tracked layer
+/// so the API error vocabulary stays whole when `tracked` is off; this
+/// path is kept for the modules that share it.
+pub use crate::budget::BudgetExceeded;
 
 impl Budget {
     pub fn new(total: u64) -> Self {
@@ -497,7 +467,7 @@ impl Budget {
         if size > self.remaining {
             let mut largest = self.largest.clone();
             insert_largest(&mut largest, path, size);
-            return Err(BudgetExceeded { largest }.into());
+            return Err(BudgetExceeded::new(largest).into());
         }
         insert_largest(&mut self.largest, path, size);
         self.remaining -= size;

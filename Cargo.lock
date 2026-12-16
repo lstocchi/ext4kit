@@ -478,7 +478,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bollard",
- "clap",
  "dua-core",
  "flate2",
  "futures-util",
@@ -494,6 +493,17 @@ dependencies = [
  "tokio-util",
  "zerocopy",
  "zstd",
+]
+
+[[package]]
+name = "ext4kit-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ext4kit",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

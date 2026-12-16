@@ -146,17 +146,7 @@ pub fn escape_name(name: &[u8]) -> String {
 /// Escapes the control characters of a walked path for display, so a
 /// hostile name cannot inject terminal escape sequences into notes and
 /// reports. Printable characters — including Unicode — are kept as-is.
-pub fn escape_display(path: &str) -> String {
-    path.chars()
-        .map(|c| {
-            if c.is_control() {
-                format!("\\x{:02x}", c as u32)
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
-}
+pub use crate::text::escape_display;
 
 /// Whether `name` is one of git's aliases for `.git`: the NTFS rules
 /// (`.git` case-insensitively with trailing dots and spaces, the `git~1`
@@ -357,14 +347,5 @@ mod tests {
         assert!(is_windows_device_name("com².txt"));
         assert!(!is_windows_device_name("COM¹x"));
         assert!(!is_windows_device_name("COMA"));
-    }
-
-    #[test]
-    fn display_paths_lose_their_control_characters() {
-        // A terminal-escape sequence in a walked name must not survive
-        // into a note; printable Unicode stays readable.
-        assert_eq!(escape_display("a\u{1b}[2Jb"), "a\\x1b[2Jb");
-        assert_eq!(escape_display("pl\u{00e1}in.txt"), "pl\u{00e1}in.txt");
-        assert_eq!(escape_display("line\u{85}break"), "line\\x85break");
     }
 }

@@ -2,8 +2,12 @@
 //! machinery the tracked-folder layer drives.
 
 pub mod git;
+pub mod path;
 mod tree;
 
+pub(crate) use path::canonical_normalized;
+#[cfg(feature = "tracked")]
+pub(crate) use path::same_repository;
 pub use tree::HostTree;
 
 use crate::{

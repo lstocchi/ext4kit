@@ -259,6 +259,7 @@ impl Ext4ImageBuilder {
     }
 
     /// Records a fallback or skip for the caller's report.
+    #[cfg(feature = "oci")]
     pub(crate) fn push_warning(&mut self, warning: BuilderWarning) {
         self.warnings.push(warning);
     }

@@ -6,34 +6,34 @@
 //! filesystem UUID, the refs of each tracked repository and any warning —
 //! instead of leaving it in the printed report or the sidecar.
 
-use super::{Events, Phase, TrackedRefs, Warning};
+use super::{Events, Phase, Warning};
+#[cfg(feature = "oci")]
+use crate::oci::{
+    self, image_size_mib,
+    local::{Engine, LocalImage},
+    remote::RemoteImage,
+};
+#[cfg(feature = "tracked")]
+use crate::tracked::{
+    create::{
+        FinishedTracking, TrackedSource, TrackingFlags, TrackingPrepared, finish_tracking,
+        prepare_tracking, retire_old_tracking,
+    },
+    refs::TrackedRefs,
+};
 use crate::{
-    error::Error,
-    ext4::Ext4ImageBuilder,
-    ext4::format::EXT4_ROOT_INO,
+    error::Error, events::Reporter, ext4::Ext4ImageBuilder, ext4::format::EXT4_ROOT_INO,
     host::HostTree,
-    oci::{
-        self, image_size_mib,
-        local::{Engine, LocalImage},
-        remote::RemoteImage,
-    },
-    tracked::{
-        create::{
-            FinishedTracking, TrackedSource, TrackingFlags, TrackingPrepared, finish_tracking,
-            prepare_tracking, retire_old_tracking,
-        },
-        events::Reporter,
-        sidecar,
-    },
 };
 use anyhow::{Result, anyhow};
+#[cfg(feature = "tracked")]
+use std::time::Duration;
 use std::{
     collections::HashSet,
     ffi::OsStr,
     fs,
     path::{Component, Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 impl From<crate::ext4::BuilderWarning> for Warning {
@@ -166,6 +166,7 @@ impl HostPath {
 /// transport prefix: [`BaseImage::parse`] accepts `docker://`,
 /// `docker-daemon:` and `containers-storage:`, and stores what follows.
 /// A value built directly is used as given.
+#[cfg(feature = "oci")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BaseImage {
     /// An image name resolved locally first, then from the registry.
@@ -178,6 +179,7 @@ pub enum BaseImage {
     Podman(String),
 }
 
+#[cfg(feature = "oci")]
 impl BaseImage {
     /// Parses the CLI's `--from` syntax into a transport and a bare
     /// reference. An empty name is invalid, whatever the transport.
@@ -208,6 +210,7 @@ impl BaseImage {
 
 /// Rejects an empty image name before a lookup can fail later, with the
 /// spec the user wrote.
+#[cfg(feature = "oci")]
 fn non_empty<'a>(name: &'a str, spec: &str) -> Result<&'a str, Error> {
     if name.is_empty() {
         return Err(Error::InvalidInput(format!(
@@ -227,6 +230,7 @@ pub struct CreateOptions {
     /// Host files and directories to import.
     pub host_paths: Vec<HostPath>,
     /// An OCI image or local engine image to import first.
+    #[cfg(feature = "oci")]
     pub base: Option<BaseImage>,
     /// The image size in MiB; `None` measures the host trees and the base
     /// image estimate.
@@ -241,6 +245,7 @@ pub struct CreateOptions {
     pub no_journal: bool,
     /// Record folder tracking for `host_paths`, or `None` for a plain
     /// image.
+    #[cfg(feature = "tracked")]
     pub tracking: Option<TrackingOptions>,
     /// How to treat an existing image at the output path.
     pub replace: ReplacePolicy,
@@ -250,6 +255,7 @@ pub struct CreateOptions {
 }
 
 /// Folder tracking at create time.
+#[cfg(feature = "tracked")]
 #[derive(Clone, Debug, Default)]
 pub struct TrackingOptions {
     /// The label of the tracking refs; `None` derives it from the image
@@ -300,8 +306,10 @@ pub struct CreateReport {
     pub fs_uuid: [u8; 16],
     /// The tracking state, or `None` for an untracked image or a create
     /// that continued after tracking failed.
+    #[cfg(feature = "tracked")]
     pub tracking: Option<TrackingReport>,
     /// What retiring the old image's tracking did, when there was any.
+    #[cfg(feature = "tracked")]
     pub retired: Option<RetiredReport>,
     /// Everything that went wrong without failing the create.
     pub warnings: Vec<Warning>,
@@ -311,11 +319,12 @@ impl CreateReport {
     /// The filesystem UUID as 32 lower-case hex digits, the compact form
     /// the guest compares against.
     pub fn fs_uuid_hex(&self) -> String {
-        sidecar::uuid_hex(&self.fs_uuid)
+        crate::ext4::reader::uuid_hex(&self.fs_uuid)
     }
 }
 
 /// The tracking state a tracked create recorded.
+#[cfg(feature = "tracked")]
 #[derive(Clone, Debug)]
 pub struct TrackingReport {
     /// The label every ref of this image lives under.
@@ -332,6 +341,7 @@ pub struct TrackingReport {
 }
 
 /// One repository's baseline.
+#[cfg(feature = "tracked")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoBase {
     /// The repository root, normalized like the mapping host paths.
@@ -345,6 +355,7 @@ pub struct RepoBase {
 }
 
 /// What retiring an existing tracked image did.
+#[cfg(feature = "tracked")]
 #[derive(Debug)]
 pub struct RetiredReport {
     /// The old image's tracking label.
@@ -403,51 +414,61 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport, Er
     reject_target_collisions(&additions, &destination_directories)?;
     reject_output_inside_add_source(output, &additions)?;
 
-    let tracking = options.tracking.as_ref();
-    let tracking_flags = TrackingFlags {
-        track: tracking.is_some(),
-        label: tracking.and_then(|tracking| tracking.label.clone()),
-        include_ignored: tracking.is_some_and(|tracking| tracking.include_ignored),
-        replace_mounted: options.replace.replace_mounted,
-        discard_unsnapshotted: options.replace.discard_unsnapshotted,
-    };
     // The tracking checks (overlap, discovery, dirty, label) all run
     // before Ext4ImageBuilder::new_file truncates the output, so a refusal
     // leaves the old image, sidecar and refs exactly as they were.
-    let sources: Vec<TrackedSource> = additions
-        .iter()
-        .map(|addition| TrackedSource {
-            source: addition.source.clone(),
-            target: addition.target(),
-            is_dir: addition.is_dir,
-        })
-        .collect();
-    let (prepared, old_tracking) =
-        prepare_tracking(&sources, output, &tracking_flags, &mut reporter)?;
+    #[cfg(feature = "tracked")]
+    let tracking_flags = {
+        let tracking = options.tracking.as_ref();
+        TrackingFlags {
+            track: tracking.is_some(),
+            label: tracking.and_then(|tracking| tracking.label.clone()),
+            include_ignored: tracking.is_some_and(|tracking| tracking.include_ignored),
+            replace_mounted: options.replace.replace_mounted,
+            discard_unsnapshotted: options.replace.discard_unsnapshotted,
+        }
+    };
+    #[cfg(feature = "tracked")]
+    let (prepared, old_tracking) = {
+        let sources: Vec<TrackedSource> = additions
+            .iter()
+            .map(|addition| TrackedSource {
+                source: addition.source.clone(),
+                target: addition.target(),
+                is_dir: addition.is_dir,
+            })
+            .collect();
+        prepare_tracking(&sources, output, &tracking_flags, &mut reporter)?
+    };
     // The OCI thread and its runtime start before anything destructive, so
     // a runtime that cannot start leaves the old image and its tracking
     // untouched. Resolution and import then share that runtime and the
     // clients built on it, so nothing outlives the runtime it was made for.
-    let oci = if options.base.is_some() {
-        Some(oci::OciWorker::start().map_err(oci_worker_failure)?)
-    } else {
-        None
-    };
-    let base = match (&options.base, &oci) {
-        (Some(base), Some(oci)) => {
+    #[cfg(feature = "oci")]
+    let base_job = match &options.base {
+        Some(base) => {
+            let worker = oci::OciWorker::start().map_err(oci_worker_failure)?;
             let base = base.clone();
-            let resolved = oci
+            let resolved = worker
                 .run(move |runtime| runtime.block_on(resolve_image(&base)).map_err(Error::Oci))
                 .map_err(oci_worker_failure)?;
-            Some(resolved?)
+            Some(BaseJob {
+                source: resolved?,
+                worker,
+            })
         }
-        _ => None,
+        None => None,
     };
-    let base_size = base
+    #[cfg(not(feature = "oci"))]
+    let base_job: Option<BaseJob> = None;
+    #[cfg(feature = "oci")]
+    let base_size = base_job
         .as_ref()
-        .map(ImageSource::size_mib)
+        .map(|job| job.source.size_mib())
         .transpose()
         .map_err(Error::Oci)?;
+    #[cfg(not(feature = "oci"))]
+    let base_size: Option<usize> = None;
     // Retiring the old tracking state runs after the network work — a
     // registry failure must leave the old image tracked, refs and sidecar
     // untouched — but before the host scan: the scan snapshots the tree
@@ -455,6 +476,7 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport, Er
     // refs the import still expects. Retirement takes the old image's
     // final snapshot, then moves its refs to previous/. Everything after
     // this point until `new_file` is local.
+    #[cfg(feature = "tracked")]
     let retired = if old_tracking.is_some() {
         Some(retire_old_tracking(
             output,
@@ -508,8 +530,7 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport, Er
         options,
         &additions,
         host_trees,
-        base,
-        oci,
+        base_job,
         &mut reporter,
     ) {
         Ok(fs_uuid) => fs_uuid,
@@ -521,6 +542,7 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport, Er
         }
     };
 
+    #[cfg(feature = "tracked")]
     let tracking = match prepared {
         Some(prepared) => {
             reporter.phase(Phase::Publishing);
@@ -529,7 +551,7 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport, Er
                 fs_uuid,
                 &prepared,
                 image_size_mb,
-                tracking,
+                options.tracking.as_ref(),
                 &mut reporter,
             )?
         }
@@ -538,7 +560,9 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport, Er
     Ok(CreateReport {
         size_mib: image_size_mb as u64,
         fs_uuid,
+        #[cfg(feature = "tracked")]
         tracking,
+        #[cfg(feature = "tracked")]
         retired: retired.map(|retired| RetiredReport {
             label: retired.label,
             snapshot: retired.snapshot,
@@ -561,8 +585,7 @@ fn populate_and_write(
     options: &CreateOptions,
     additions: &[Addition],
     host_trees: Option<Vec<HostTree>>,
-    base: Option<ImageSource>,
-    oci: Option<oci::OciWorker>,
+    base_job: Option<BaseJob>,
     reporter: &mut Reporter,
 ) -> Result<[u8; 16], Error> {
     // Creating a file-backed image can fall back to a dense file; report
@@ -574,11 +597,15 @@ fn populate_and_write(
     builder.reserve_inodes();
     builder.set_host_owner(options.host_owner);
 
-    if let Some(source) = base {
+    #[cfg(feature = "oci")]
+    if let Some(BaseJob {
+        source,
+        worker: oci,
+    }) = base_job
+    {
         // Report the phase here, on the caller's thread, like every other
         // phase: a callback never moves to the library's OCI thread.
         reporter.phase(Phase::Pulling);
-        let oci = oci.as_ref().expect("a base image implies an OCI worker");
         // The builder travels with the job and comes back: the worker has
         // no access to the caller's stack, and the import result must not
         // hide the builder, because warnings are read from it afterwards.
@@ -596,10 +623,9 @@ fn populate_and_write(
         // Skipped xattrs surface while the layers are applied.
         flush_builder_warnings(&mut builder, reporter);
     }
-    // The base image is applied, so the OCI runtime is no longer needed.
-    // Stop it now instead of at the end of the run: an idle worker and its
-    // runtime must not outlive the import.
-    drop(oci);
+    // Without the OCI feature there is no base job to apply.
+    #[cfg(not(feature = "oci"))]
+    let _ = base_job;
 
     // Import a directory before anything that needs it as a destination.  This
     // lets `--add b:/a` provide `/a/b` for a later `--add c:/a/b`.
@@ -705,6 +731,7 @@ fn builder_failure(error: anyhow::Error) -> Error {
 /// Maps a failure to start the OCI worker or run one of its jobs: a
 /// startup failure is a local resource failure ([`Error::Io`]); a worker
 /// that stopped or panicked is internal.
+#[cfg(feature = "oci")]
 fn oci_worker_failure(error: oci::RunError) -> Error {
     match error {
         oci::RunError::Runtime(source) => oci_runtime_failure(source),
@@ -714,6 +741,7 @@ fn oci_worker_failure(error: oci::RunError) -> Error {
 
 /// The runtime the OCI work needs could not start: a local resource
 /// failure, not an image or network one, so it stays [`Error::Io`].
+#[cfg(feature = "oci")]
 fn oci_runtime_failure(source: std::io::Error) -> Error {
     Error::Io {
         context: "cannot start the runtime that pulls the base image".to_owned(),
@@ -724,6 +752,7 @@ fn oci_runtime_failure(source: std::io::Error) -> Error {
 /// Keeps an exhausted image typed as [`Error::NoSpace`] even when the
 /// builder error surfaces while applying an OCI layer; every other import
 /// failure keeps its whole anyhow context chain as [`Error::Oci`].
+#[cfg(feature = "oci")]
 fn oci_failure(error: anyhow::Error) -> Error {
     if any_cause_is_no_space(&error) {
         Error::NoSpace
@@ -733,6 +762,7 @@ fn oci_failure(error: anyhow::Error) -> Error {
 }
 
 /// Whether `error` or any cause in its chain is [`Error::NoSpace`].
+#[cfg(feature = "oci")]
 fn any_cause_is_no_space(error: &anyhow::Error) -> bool {
     let mut cause: &(dyn std::error::Error + 'static) = error.as_ref();
     loop {
@@ -751,6 +781,7 @@ fn any_cause_is_no_space(error: &anyhow::Error) -> bool {
 /// With `allow_untracked` the created image is kept and reported as a
 /// warning; without it the image is removed and the failure is
 /// [`Error::TrackingFailed`].
+#[cfg(feature = "tracked")]
 fn finish_or_warn(
     output: &Path,
     fs_uuid: [u8; 16],
@@ -793,6 +824,7 @@ fn finish_or_warn(
 }
 
 /// Turns the tracking layer's result into the API's.
+#[cfg(feature = "tracked")]
 fn tracking_report(finished: FinishedTracking) -> TrackingReport {
     let refs = TrackedRefs::for_label(&finished.label);
     TrackingReport {
@@ -1059,9 +1091,9 @@ fn reject_output_inside_add_source(output: &Path, additions: &[Addition]) -> Res
     let Some(resolved) = comparable_location(output) else {
         return Ok(());
     };
-    let resolved = crate::tracked::canonical_normalized(&resolved);
+    let resolved = crate::host::canonical_normalized(&resolved);
     for addition in additions {
-        let source = crate::tracked::canonical_normalized(&addition.source);
+        let source = crate::host::canonical_normalized(&addition.source);
         let inside = resolved == source
             || resolved
                 .strip_prefix(&source)
@@ -1135,11 +1167,25 @@ fn reappendable_component(path: &Path) -> Option<&OsStr> {
     }
 }
 
+/// A resolved base image and the worker that owns its runtime.
+#[cfg(feature = "oci")]
+struct BaseJob {
+    source: ImageSource,
+    worker: oci::OciWorker,
+}
+
+/// Without the OCI feature no base image can exist; the type keeps the
+/// create signature the same in both builds.
+#[cfg(not(feature = "oci"))]
+enum BaseJob {}
+
+#[cfg(feature = "oci")]
 enum ImageSource {
     Local(LocalImage),
     Remote(Box<RemoteImage>),
 }
 
+#[cfg(feature = "oci")]
 impl ImageSource {
     fn size_mib(&self) -> Result<usize> {
         match self {
@@ -1151,6 +1197,7 @@ impl ImageSource {
 
 /// Resolves explicit transports first; a plain name favors a locally present
 /// image and otherwise uses the registry without ever pulling through an engine.
+#[cfg(feature = "oci")]
 async fn resolve_image(base: &BaseImage) -> Result<ImageSource> {
     match base {
         BaseImage::Docker(name) => {
@@ -1179,6 +1226,7 @@ async fn resolve_image(base: &BaseImage) -> Result<ImageSource> {
     }
 }
 
+#[cfg(feature = "oci")]
 fn local_image_size_mib(size: u64) -> Result<usize> {
     // Keep the computation integral: floor(size * 1.2) plus the buffer, then
     // round the resulting filesystem allocation up to a MiB.
@@ -1208,17 +1256,22 @@ fn output_image_size_mib(
 mod tests {
     use super::*;
     use crate::ext4::reader::ImageReader;
+    #[cfg(feature = "tracked")]
     use crate::host::git::{Repo, test_support::repo_fixture};
+    #[cfg(feature = "tracked")]
     use crate::tracked::sidecar::Sidecar;
+    #[cfg(feature = "tracked")]
     use std::{path::PathBuf, sync::Mutex};
 
     /// Keeps every callback so a test can assert what a wrapper would see.
+    #[cfg(feature = "tracked")]
     #[derive(Default)]
     struct RecordingEvents {
         warnings: Mutex<Vec<Warning>>,
         phases: Mutex<Vec<Phase>>,
     }
 
+    #[cfg(feature = "tracked")]
     impl Events for RecordingEvents {
         fn warning(&self, warning: &Warning) {
             self.warnings.lock().unwrap().push(warning.clone());
@@ -1236,17 +1289,21 @@ mod tests {
         // The OCI import closure hands the builder to the scoped thread.
         assert_send::<Ext4ImageBuilder>();
         assert_send_sync::<CreateOptions>();
+        #[cfg(feature = "tracked")]
         assert_send_sync::<TrackingOptions>();
         assert_send_sync::<ReplacePolicy>();
         assert_send_sync::<HostPath>();
+        #[cfg(feature = "oci")]
         assert_send_sync::<BaseImage>();
         assert_send_sync::<Warning>();
         assert_send_sync::<Phase>();
         assert_send_sync::<Error>();
+        #[cfg(feature = "tracked")]
         assert_send_sync::<super::super::RepoFailure>();
         assert_send_sync::<super::super::Gate>();
     }
 
+    #[cfg(feature = "tracked")]
     #[test]
     fn events_see_import_progress_and_warnings() {
         let Some((repository, _repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
@@ -1291,6 +1348,7 @@ mod tests {
         assert_eq!(report.warnings, warnings);
     }
 
+    #[cfg(feature = "oci")]
     #[test]
     fn a_create_with_a_base_image_runs_inside_an_async_context() {
         let directory = tempfile::tempdir().unwrap();
@@ -1339,6 +1397,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tracked")]
     fn options_for(source: &Path, target: &str, allow_untracked: bool) -> CreateOptions {
         CreateOptions {
             host_paths: vec![HostPath::new(source, target)],
@@ -1357,7 +1416,9 @@ mod tests {
         let output = directory.path().join("out.img");
         let report = create(&output, &CreateOptions::default()).unwrap();
         assert_eq!(report.size_mib, 16);
+        #[cfg(feature = "tracked")]
         assert!(report.tracking.is_none());
+        #[cfg(feature = "tracked")]
         assert!(report.retired.is_none());
         assert!(report.warnings.is_empty());
         let (_, state) = ImageReader::open(&output).unwrap();
@@ -1367,6 +1428,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tracked")]
     #[test]
     fn a_tracked_create_reports_the_uuid_and_refs() {
         let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
@@ -1396,12 +1458,14 @@ mod tests {
     /// the loose ref file has to go. Git removes an empty directory but
     /// cannot replace one holding an entry, and `for-each-ref` still
     /// succeeds, so the label pre-check passes and the write itself fails.
+    #[cfg(feature = "tracked")]
     fn block_the_base_ref(repo: &Repo) {
         let base = repo.root.join(".git/refs/ext4kit/out/base");
         fs::create_dir_all(&base).unwrap();
         fs::write(base.join("keep"), "").unwrap();
     }
 
+    #[cfg(feature = "tracked")]
     #[test]
     fn a_failed_ref_write_removes_the_image_by_default() {
         let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
@@ -1424,6 +1488,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tracked")]
     #[test]
     fn a_failed_ref_write_is_a_warning_when_untracked_is_allowed() {
         let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
@@ -1451,12 +1516,14 @@ mod tests {
     /// write stages `<sidecar>.tmp` and renames it into place, so a
     /// directory at that staging path fails the write. A directory at the
     /// final sidecar path would fail earlier, in `prepare_tracking`.
+    #[cfg(feature = "tracked")]
     fn block_the_sidecar(output: &Path) {
         let mut blocker = output.as_os_str().to_os_string();
         blocker.push(".ext4kit-tracked.tmp");
         fs::create_dir_all(PathBuf::from(blocker)).unwrap();
     }
 
+    #[cfg(feature = "tracked")]
     #[test]
     fn a_failed_sidecar_write_removes_the_image_and_its_refs() {
         let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
@@ -1481,6 +1548,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tracked")]
     #[test]
     fn a_failed_sidecar_write_is_a_warning_when_untracked_is_allowed() {
         let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
@@ -1593,6 +1661,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "oci")]
     #[test]
     fn an_oci_import_that_exhausts_the_image_is_no_space() {
         assert!(matches!(
@@ -1754,6 +1823,7 @@ mod tests {
         assert_eq!(fs::read_to_string(source.join("a.txt")).unwrap(), "hi\n");
     }
 
+    #[cfg(feature = "oci")]
     #[test]
     fn routes_explicit_transports() {
         assert_eq!(
@@ -1787,6 +1857,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "oci")]
     #[test]
     fn remote_resolution_requires_a_bare_reference() {
         // The enum stores a bare reference; a directly built
@@ -1797,6 +1868,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[cfg(feature = "oci")]
     #[test]
     fn local_size_adds_twenty_percent_and_a_512_mib_buffer() {
         assert_eq!(local_image_size_mib(100 * 1024 * 1024).unwrap(), 632);

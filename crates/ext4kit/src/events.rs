@@ -1,10 +1,10 @@
-//! The callbacks and warnings the tracked layer emits instead of printing.
+//! The callbacks and warnings the library emits instead of printing.
 //!
-//! The types live here rather than in [`crate::api`] so the tracked layer,
-//! which discovers most of these conditions, can name them; the API
-//! re-exports them, and that is the path a wrapper uses. Nothing in this
-//! module or its callers writes to the terminal: [`Events`] is the only
-//! channel out, and [`Warning`] is the data that flows through it.
+//! The types live here rather than in [`crate::api`] so the core, OCI and
+//! tracked layers, which discover most of these conditions, can name them;
+//! the API re-exports them, and that is the path a wrapper uses. Nothing
+//! in this module or its callers writes to the terminal: [`Events`] is the
+//! only channel out, and [`Warning`] is the data that flows through it.
 
 use std::{fmt, path::PathBuf, sync::Arc};
 
@@ -119,8 +119,9 @@ pub enum Warning {
     /// previous refs cannot be moved.
     RepositoryMissing { root: String, label: String },
     /// Git is not on `PATH`, so the old label's refs were left in place
-    /// instead of moved under `previous/`.
-    RefsLeftInPlace { image: PathBuf, label: String },
+    /// instead of moved under `previous/`. `chain` is the full chain
+    /// prefix, e.g. `refs/ext4kit/out/`.
+    RefsLeftInPlace { image: PathBuf, chain: String },
     // --- core ---
     /// The output file could not be marked sparse, so it was written
     /// dense: correct, but slower and larger on disk.
@@ -242,12 +243,12 @@ impl fmt::Display for Warning {
                 "note: the repository {root} of {label} no longer exists; its previous \
                  refs cannot be moved"
             ),
-            Self::RefsLeftInPlace { image, label } => write!(
+            Self::RefsLeftInPlace { image, chain } => write!(
                 formatter,
                 "warning: git is not on PATH; the previous tracking refs of {} were \
                  left in place under {}",
                 image.display(),
-                crate::tracked::refs::TrackedRefs::for_label(label).chain
+                chain
             ),
             Self::SparseFallback { path, reason } => write!(
                 formatter,

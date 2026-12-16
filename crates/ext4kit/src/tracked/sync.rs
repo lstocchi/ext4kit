@@ -17,7 +17,6 @@
 
 use super::{
     commit::{Budget, BudgetExceeded},
-    events::{Events, Phase, Reporter, Warning},
     names::{self, NameClass},
     normalize_host_path,
     refs::{self, TrackedRefs},
@@ -25,6 +24,7 @@ use super::{
     sidecar::Sidecar,
     unix_now,
 };
+use crate::events::{Events, Phase, Reporter, Warning};
 use crate::{
     error::{Error, RebaseRefusal},
     host::git::{

@@ -1238,7 +1238,7 @@ mod tests {
             },
             Warning::RefsLeftInPlace {
                 image: PathBuf::from("out.img"),
-                label: "out".to_owned(),
+                chain: "refs/ext4kit/out/".to_owned(),
             },
             Warning::SparseFallback {
                 path: PathBuf::from("out.img"),

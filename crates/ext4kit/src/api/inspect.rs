@@ -4,16 +4,20 @@
 //! [`image_state`] answers the questions a supervisor asks before starting
 //! a VM (mounted, journaled, journal empty, errors flagged, warnings).
 //! [`tracking_info`] returns the sidecar's tracking facts with the ref
-//! names already formatted, so a wrapper can show or store them verbatim.
+//! names already formatted, so a wrapper can show or store them verbatim;
+//! it exists only with the `tracked` feature.
 
 use crate::error::Error;
 use crate::ext4::reader::{ImageReader, ImageState};
+#[cfg(feature = "tracked")]
 use crate::tracked::{
     Mapping,
     refs::{DEFAULT_NAMESPACE, TrackedRefs},
     sidecar::Sidecar,
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "tracked")]
+use std::path::PathBuf;
 
 /// Reports the image's on-disk state without changing it.
 pub fn image_state(image: &Path) -> Result<ImageState, Error> {
@@ -21,6 +25,7 @@ pub fn image_state(image: &Path) -> Result<ImageState, Error> {
 }
 
 /// The tracking facts the sidecar beside `image` records.
+#[cfg(feature = "tracked")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackingInfo {
     /// The label of the image's ref chain.
@@ -40,6 +45,7 @@ pub struct TrackingInfo {
 }
 
 /// One tracked repository's baseline.
+#[cfg(feature = "tracked")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackingRepo {
     /// The repository root, normalized like the mapping host paths.
@@ -55,9 +61,9 @@ pub struct TrackingRepo {
 /// Reads the tracking sidecar of `image`.
 ///
 /// `Ok(None)` means the image carries no sidecar at all (an image created
-/// without tracking, or by an older ext4kit); a malformed or newer sidecar
-/// is still an error, because silently treating it as untracked would
-/// discard real state.
+/// without tracking); a malformed or newer sidecar is still an error,
+/// because silently treating it as untracked would discard real state.
+#[cfg(feature = "tracked")]
 pub fn tracking_info(image: &Path) -> Result<Option<TrackingInfo>, Error> {
     let sidecar = match Sidecar::load(image) {
         Ok(sidecar) => sidecar,
@@ -85,7 +91,7 @@ pub fn tracking_info(image: &Path) -> Result<Option<TrackingInfo>, Error> {
     }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tracked"))]
 mod tests {
     use super::*;
     use crate::ext4::test_support::fresh_builder;
@@ -101,7 +107,7 @@ mod tests {
         Sidecar {
             tool: "ext4kit test".to_owned(),
             created_unix: 0,
-            image_uuid: crate::tracked::sidecar::uuid_hex(&reader.fs_uuid()),
+            image_uuid: crate::ext4::reader::uuid_hex(&reader.fs_uuid()),
             label: label.to_owned(),
             include_ignored: true,
             mappings: vec![Mapping {

@@ -68,6 +68,12 @@ pub struct ImageState {
     pub warnings: Vec<String>,
 }
 
+/// Formats a filesystem UUID as 32 lower-case hex digits, the compact form
+/// a guest and the tracking sidecar both use.
+pub fn uuid_hex(uuid: &[u8; 16]) -> String {
+    uuid.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// The jbd2 journal superblock: the first block of the journal inode. Only
 /// the fields the emptiness check needs are decoded.
 pub(crate) struct JournalSuperblock {
