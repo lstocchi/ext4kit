@@ -383,6 +383,15 @@ pub struct RetiredReport {
 /// `output` is already gone by then, as described on
 /// [`TrackingOptions::allow_untracked`].
 ///
+/// What can be checked without walking a source — a target component, a
+/// source basename, an output inside a source — is refused before `output`
+/// is touched. An explicit `size_mib` skips the host-tree scan, so an
+/// entry only the walk can reject (a name the host filesystem allows but
+/// ext4 does not, an unreadable file, an unsupported file type) fails
+/// after it; such a create then loses an image already at `output`. Sizing
+/// from the trees (`size_mib: None`) scans them first, so descendant names
+/// are checked before the write.
+///
 /// **Blocking.** The call is synchronous and does the import on the
 /// calling thread, so an async caller should run it on a blocking worker
 /// (`spawn_blocking`) to keep its executor free. The base image is pulled
@@ -900,6 +909,14 @@ impl Addition {
                 .to_owned();
             (target, source_name)
         };
+        // The entry name becomes a directory record. An exact target's
+        // components were checked above, but `--add` takes it from the
+        // source basename, whose encoding can exceed the ext4 limit on a
+        // host that counts UTF-16 units; refuse it before the output file
+        // is truncated rather than during the import.
+        Ext4ImageBuilder::validate_name(&name).map_err(|error| {
+            Error::InvalidInput(format!("cannot create image entry {name:?}: {error}"))
+        })?;
         Ok(Self {
             source,
             name,
@@ -996,12 +1013,21 @@ fn normalize_verbatim_path(source: PathBuf) -> PathBuf {
     source
 }
 
-/// Rejects filesystem roots, which have no name to place in the image.
+/// Rejects a source that cannot supply the entry name: a filesystem root,
+/// which has no basename, or a basename that is not valid UTF-8. An exact
+/// target names the entry itself, but a filesystem root is still refused
+/// for the reason in the match arm below.
 fn validate_add_source(source: &Path) -> Result<(), Error> {
     match source.file_name().and_then(|name| name.to_str()) {
         Some(_) => Ok(()),
+        // An exact target names the entry itself, but a filesystem root is
+        // still refused: `create` makes the output before it walks the
+        // source, and its containment check cannot exclude an output from a
+        // tree that contains every path. A whole filesystem is not a
+        // supported import source.
         None if source.parent().is_none() => Err(Error::InvalidInput(format!(
-            "add source is a filesystem root and cannot be imported as a named image entry: {}",
+            "add source is a filesystem root and cannot be imported; map a directory \
+             inside it instead: {}",
             source.display()
         ))),
         None => Err(Error::InvalidInput(format!(
@@ -1041,6 +1067,18 @@ fn normalize_destination(destination: &str) -> Result<String, Error> {
         return Err(Error::InvalidInput(format!(
             "destination cannot contain '.' or '..': {destination}"
         )));
+    }
+    // Every component becomes a directory record: the intermediate ones
+    // `ensure_host_destination` creates and, for an exact target, the
+    // entry itself. Checking now keeps an unusable path an input error
+    // instead of a builder failure in the middle of the import, after the
+    // output file has been truncated.
+    for component in &components {
+        Ext4ImageBuilder::validate_name(component).map_err(|error| {
+            Error::InvalidInput(format!(
+                "destination component {component:?} is not usable as an image name: {error}"
+            ))
+        })?;
     }
     Ok(if components.is_empty() {
         "/".to_owned()
@@ -1470,6 +1508,56 @@ mod tests {
         assert_eq!(fs_uuid_hex, Sidecar::load(&output).unwrap().image_uuid);
     }
 
+    /// An exact target is recorded as the image path it landed at, so a
+    /// snapshot walks the tree the import actually wrote. The old
+    /// basename-appending behaviour recorded a path that did not exist.
+    #[cfg(feature = "tracked")]
+    #[test]
+    fn a_tracked_exact_target_records_the_image_path_it_landed_at() {
+        let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let output_directory = tempfile::tempdir().unwrap();
+        let output = output_directory.path().join("out.img");
+        let options = CreateOptions {
+            host_paths: vec![HostPath::at(repository.path(), "/work/data")],
+            size_mib: Some(16),
+            tracking: Some(TrackingOptions {
+                allow_untracked: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let report = create(&output, &options).unwrap();
+        let sidecar = Sidecar::load(&output).unwrap();
+        assert_eq!(sidecar.mappings[0].image, "/work/data");
+        assert_eq!(sidecar.mappings[0].repo_relative, "");
+        assert_eq!(
+            report.fs_uuid_hex(),
+            sidecar.image_uuid,
+            "the sidecar names the image the create wrote"
+        );
+
+        // The baseline holds the repository content at the tree root, not
+        // under the host directory's name.
+        let base = report.tracking.expect("the create is tracked").repos[0]
+            .base_commit
+            .clone();
+        let shown = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo.root)
+            .args(["show", &format!("{base}:a.txt")])
+            .output()
+            .unwrap();
+        assert!(
+            shown.status.success(),
+            "{}",
+            String::from_utf8_lossy(&shown.stderr)
+        );
+        assert_eq!(shown.stdout, b"a\n");
+    }
+
     /// Makes the base ref an unwritable path: a non-empty directory where
     /// the loose ref file has to go. Git removes an empty directory but
     /// cannot replace one holding an entry, and `for-each-ref` still
@@ -1802,6 +1890,83 @@ mod tests {
             );
             assert!(!output.exists());
         }
+    }
+
+    #[test]
+    fn an_unusable_target_component_is_refused_before_the_output_is_touched() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = repository_tree(directory.path());
+        let output = directory.path().join("out.img");
+        // The target string is independent of the host filesystem, so its
+        // components can exceed ext4's 255-byte name limit even when no host
+        // entry can.
+        let long = "a".repeat(256);
+        for target in [format!("/work/{long}"), format!("/{long}/data")] {
+            // The old image must survive an input that cannot be imported:
+            // the refusal belongs before `new_file` truncates the output.
+            fs::write(&output, b"the old image").unwrap();
+            let options = CreateOptions {
+                host_paths: vec![HostPath::at(&source, &target)],
+                size_mib: Some(16),
+                ..Default::default()
+            };
+            let error = create(&output, &options).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
+            assert!(error.to_string().contains("255"), "{error}");
+            assert_eq!(
+                fs::read(&output).unwrap(),
+                b"the old image",
+                "the previous image survives the refusal"
+            );
+        }
+    }
+
+    /// Windows name limits count UTF-16 units, ext4 counts bytes: a source
+    /// directory whose basename fits on the host can still be an entry the
+    /// image cannot hold. The refusal must come before the output is
+    /// truncated.
+    #[cfg(windows)]
+    #[test]
+    fn an_over_long_source_name_is_refused_before_the_output_is_touched() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("漢".repeat(100));
+        fs::create_dir(&source).unwrap();
+        let output = directory.path().join("out.img");
+        fs::write(&output, b"the old image").unwrap();
+        let options = CreateOptions {
+            host_paths: vec![HostPath::new(&source, "/work")],
+            size_mib: Some(16),
+            ..Default::default()
+        };
+
+        let error = create(&output, &options).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
+        assert!(error.to_string().contains("255"), "{error}");
+        assert_eq!(fs::read(&output).unwrap(), b"the old image");
+    }
+
+    /// Sizing from the host trees scans them before the output is opened,
+    /// so a descendant the image cannot hold is found there. The explicit
+    /// size path cannot know it without walking, which is why `create`
+    /// documents that case as an import failure.
+    #[cfg(windows)]
+    #[test]
+    fn sizing_from_the_trees_checks_descendant_names_before_the_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("src");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("漢".repeat(100)), b"x").unwrap();
+        let output = directory.path().join("out.img");
+        fs::write(&output, b"the old image").unwrap();
+        let options = CreateOptions {
+            host_paths: vec![HostPath::new(&source, "/work")],
+            size_mib: None,
+            ..Default::default()
+        };
+
+        let error = create(&output, &options).unwrap_err();
+        assert!(error.to_string().contains("255"), "{error}");
+        assert_eq!(fs::read(&output).unwrap(), b"the old image");
     }
 
     #[test]
