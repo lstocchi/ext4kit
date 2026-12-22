@@ -4,6 +4,9 @@
 
 It is intended to make application files available to Linux VMs through ext4 disk images rather than shared folders.
 
+New to ext4kit? Try the hands-on guide, with labs for Windows, Linux and macOS:
+<https://redhat-developer.github.io/ext4kit/> (source: [docs/mastering-ext4kit.md](docs/mastering-ext4kit.md)).
+
 The `ext4kit` crate is a library first — the binary is a thin CLI over its
 `api` module, which wrappers embed to create and snapshot images
 in-process. See [Using ext4kit as a library](docs/library.md).
