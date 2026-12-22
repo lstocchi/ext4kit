@@ -66,7 +66,8 @@ cargo run -p ext4kit-cli -- create --from docker.io/library/alpine:latest `
 To require a local Docker or Podman image, use the `docker-daemon:` or
 `containers-storage:` transport respectively. Local resolution honours
 `DOCKER_HOST` / `CONTAINER_HOST` and otherwise tries the default Unix sockets
-or Windows named pipes:
+(on macOS also the Podman machine sockets under `$TMPDIR`, the default
+connection's machine first) or Windows named pipes:
 
 ```powershell
 cargo run -p ext4kit-cli -- create --from docker-daemon:alpine:latest output.img

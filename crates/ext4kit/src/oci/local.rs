@@ -217,6 +217,8 @@ fn default_endpoints(engine: Engine) -> Vec<String> {
         Engine::Podman => {
             endpoints.extend(runtime_dir.map(|dir| format!("{dir}/podman/podman.sock")));
             endpoints.push("/run/podman/podman.sock".into());
+            #[cfg(target_os = "macos")]
+            endpoints.extend(podman_machine_sockets_from_env());
         }
         Engine::Docker => {
             endpoints.push("/var/run/docker.sock".into());
@@ -229,6 +231,78 @@ fn default_endpoints(engine: Engine) -> Vec<String> {
         }
     }
     endpoints
+}
+
+/// The Podman machine API sockets of this macOS user, read from the
+/// environment and Podman's connection config; see [`podman_machine_sockets`].
+///
+/// macOS has no `XDG_RUNTIME_DIR`: `podman machine` forwards each Linux VM's
+/// API to `<machine>-api.sock` under the per-user temporary directory,
+/// which Podman resolves like Go's `os.TempDir` (`$TMPDIR`, else `/tmp`),
+/// the same rule as `std::env::temp_dir`.
+#[cfg(target_os = "macos")]
+fn podman_machine_sockets_from_env() -> Vec<String> {
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".config"))
+        });
+    let connections = config_dir.and_then(|dir| {
+        std::fs::read_to_string(dir.join("containers").join("podman-connections.json")).ok()
+    });
+    podman_machine_sockets(&std::env::temp_dir().join("podman"), connections.as_deref())
+}
+
+/// Returns the machine API sockets in `socket_dir` to try, in order: the
+/// machine behind Podman's default connection (from the
+/// `podman-connections.json` text in `connections`), then every other
+/// `*-api.sock` by name. With none on disk it returns the default machine's
+/// path, so the connection error names where Podman would put it.
+///
+/// Every machine ever started leaves its socket file behind, so a stale
+/// one is expected here; `connect` skips any endpoint that does not answer.
+#[cfg(any(target_os = "macos", test))]
+fn podman_machine_sockets(socket_dir: &std::path::Path, connections: Option<&str>) -> Vec<String> {
+    const SUFFIX: &str = "-api.sock";
+    let path_text = |name: &str| {
+        socket_dir
+            .join(format!("{name}{SUFFIX}"))
+            .into_os_string()
+            .into_string()
+            .ok()
+    };
+    let mut machines: Vec<String> = std::fs::read_dir(socket_dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter_map(|file| Some(file.strip_suffix(SUFFIX)?.to_owned()))
+        .filter(|machine| !machine.is_empty())
+        .collect();
+    machines.sort();
+
+    // A rootful connection is named `<machine>-root` but shares the
+    // machine's socket, which forwards to whichever mode the machine runs.
+    let default = connections
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|config| config["Connection"]["Default"].as_str().map(str::to_owned));
+    let position = default.and_then(|default| {
+        let rootless = default.strip_suffix("-root");
+        [Some(default.as_str()), rootless]
+            .into_iter()
+            .flatten()
+            .find_map(|name| machines.iter().position(|machine| machine == name))
+    });
+    if let Some(position) = position {
+        let machine = machines.remove(position);
+        machines.insert(0, machine);
+    }
+    if machines.is_empty() {
+        machines.push("podman-machine-default".into());
+    }
+    machines
+        .iter()
+        .filter_map(|machine| path_text(machine))
+        .collect()
 }
 
 #[cfg(windows)]
@@ -315,6 +389,73 @@ mod tests {
     use super::{CleanupOnDrop, block_on_within};
     use std::cell::Cell;
     use std::time::Duration;
+
+    /// The machine names `podman_machine_sockets` returns for a socket
+    /// directory holding `files` and the given connection config.
+    fn machine_order(files: &[&str], connections: Option<&str>) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        for file in files {
+            std::fs::write(dir.path().join(file), b"").unwrap();
+        }
+        super::podman_machine_sockets(dir.path(), connections)
+            .iter()
+            .map(|socket| {
+                let name = std::path::Path::new(socket).file_name().unwrap();
+                name.to_str()
+                    .unwrap()
+                    .trim_end_matches("-api.sock")
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn default_connection(name: &str) -> String {
+        format!(r#"{{"Connection":{{"Default":"{name}","Connections":{{}}}},"Farm":{{}}}}"#)
+    }
+
+    #[test]
+    fn the_default_connections_machine_socket_comes_first() {
+        let files = [
+            "podman-machine-default-api.sock",
+            "podman-machine-default-gvproxy.sock",
+            "v4-api.sock",
+            "v4.log",
+        ];
+        assert_eq!(
+            machine_order(&files, Some(&default_connection("v4"))),
+            ["v4", "podman-machine-default"]
+        );
+        // A rootful default connection shares its machine's socket.
+        assert_eq!(
+            machine_order(&files, Some(&default_connection("v4-root"))),
+            ["v4", "podman-machine-default"]
+        );
+    }
+
+    #[test]
+    fn without_a_usable_default_every_machine_socket_is_tried_by_name() {
+        let files = ["v4-api.sock", "podman-machine-default-api.sock"];
+        let sorted = ["podman-machine-default", "v4"];
+        assert_eq!(machine_order(&files, None), sorted);
+        assert_eq!(machine_order(&files, Some("not json")), sorted);
+        // A default that is not a local machine (a remote ssh connection).
+        assert_eq!(
+            machine_order(&files, Some(&default_connection("remote"))),
+            sorted
+        );
+    }
+
+    #[test]
+    fn with_no_machine_socket_the_default_machine_path_is_named() {
+        assert_eq!(machine_order(&[], None), ["podman-machine-default"]);
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("podman");
+        let expected = missing.join("podman-machine-default-api.sock");
+        assert_eq!(
+            super::podman_machine_sockets(&missing, None),
+            [expected.to_str().unwrap()]
+        );
+    }
 
     #[test]
     fn a_time_limited_wait_works_from_a_thread_without_a_runtime_context() {
