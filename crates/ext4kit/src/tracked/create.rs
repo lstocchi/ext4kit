@@ -289,10 +289,27 @@ pub(crate) fn prepare_tracking(
             .map(|m| m.repo_relative.clone())
             .filter(|path| !path.is_empty())
             .collect();
-        let dirty = !repo.dirty_paths(&subtrees)?.is_empty();
-        if dirty {
-            reporter.warn(Warning::DirtyAtCreate { repo: root.clone() });
-        }
+        // The check is advisory, so a failing `git status` must not cost
+        // the image its tracking: a broken required clean filter (a
+        // missing git-lfs) fails status on any file it has to re-clean,
+        // while the baseline carries such paths forward. Unknown counts
+        // as dirty, the state that tells the user to commit first.
+        let dirty = match repo.dirty_paths(&subtrees) {
+            Ok(paths) => {
+                let dirty = !paths.is_empty();
+                if dirty {
+                    reporter.warn(Warning::DirtyAtCreate { repo: root.clone() });
+                }
+                dirty
+            }
+            Err(error) => {
+                reporter.warn(Warning::DirtyCheckFailed {
+                    repo: root.clone(),
+                    reason: format!("{error:#}"),
+                });
+                true
+            }
+        };
         advise_artifact_directories(&repo, &mappings, root, reporter);
         repos.push(PendingRepo {
             root: root.clone(),
