@@ -11,6 +11,10 @@
 //! wrapper that already handles a snapshot's budget handles a capture's
 //! the same way; it pulls in no layer of its own.
 
+// Re-exported by `crate::api` as the error vocabulary a wrapper matches
+// on, so every item and field must be documented.
+#![warn(missing_docs)]
+
 use crate::budget::BudgetExceeded;
 use std::{fmt, io, path::PathBuf};
 
@@ -191,7 +195,9 @@ pub enum Error {
     /// being done, `source` why it failed.
     #[error("{context}")]
     Io {
+        /// What the operation was doing, naming the path it touched.
         context: String,
+        /// Why it failed.
         #[source]
         source: io::Error,
     },
@@ -230,8 +236,13 @@ pub enum Error {
     /// carries the reason.
     #[error("tracking failed")]
     TrackingFailed {
+        /// The base refs the cleanup could not delete, empty when it
+        /// removed every ref this run created.
         leftover_refs: Vec<LeftoverRef>,
+        /// Whether the image just written was removed. When it is false,
+        /// the partial image is still at the output path.
         image_removed: bool,
+        /// Why the tracking step failed.
         #[source]
         source: anyhow::Error,
     },

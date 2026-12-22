@@ -47,3 +47,9 @@ zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# The wrapper round trip a CI build compiles (`cargo clippy --all-targets`
+# covers it) and anyone can run; it needs the tracking layer.
+[[example]]
+name = "wrapper_flow"
+required-features = ["tracked"]

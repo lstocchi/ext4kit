@@ -152,13 +152,15 @@ impl Repo {
             let header = String::from_utf8_lossy(&record[..tab]);
             let raw_path = record[tab + 1..].to_vec();
             let mut fields = header.split_whitespace();
-            let (Some(mode), Some(kind), Some(sha)) = (fields.next(), fields.next(), fields.next())
+            // The kind column (blob/tree/commit) is parsed and dropped:
+            // entry-ness is decided from the mode, exactly as git does.
+            let (Some(mode), Some(_kind), Some(sha)) =
+                (fields.next(), fields.next(), fields.next())
             else {
                 continue;
             };
             entries.push(TreeEntry {
                 mode: mode.to_owned(),
-                kind: kind.to_owned(),
                 sha: sha.to_owned(),
                 path: String::from_utf8_lossy(&raw_path).into_owned(),
                 raw_path,
@@ -433,7 +435,6 @@ pub struct TreeEntry {
     /// The full mode string: `100644`, `100755`, `120000`, `160000`,
     /// `040000`.
     pub mode: String,
-    pub kind: String,
     pub sha: String,
     /// The path as a lossy UTF-8 string, for lookups and display.
     pub path: String,
@@ -583,14 +584,12 @@ mod tests {
         let entries = vec![
             TreeEntry {
                 mode: "040000".into(),
-                kind: "tree".into(),
                 sha: "1".into(),
                 path: "build".into(),
                 raw_path: b"build".to_vec(),
             },
             TreeEntry {
                 mode: "100644".into(),
-                kind: "blob".into(),
                 sha: "2".into(),
                 path: "build/keep.txt".into(),
                 raw_path: b"build/keep.txt".to_vec(),
@@ -608,7 +607,6 @@ mod tests {
         // so neither HEAD entry is lost when the tree is re-emitted.
         let entry = |raw: &[u8]| TreeEntry {
             mode: "100644".into(),
-            kind: "blob".into(),
             sha: "1".into(),
             path: String::from_utf8_lossy(raw).into_owned(),
             raw_path: raw.to_vec(),

@@ -20,11 +20,12 @@ use super::{
     RepoSettings, RunOptions,
     gate::{self, Gate},
 };
+use crate::budget::BudgetExceeded;
 use crate::ext4::reader::ImageReader;
 use crate::host::git::Repo;
 use crate::tracked::{
     Mapping,
-    commit::{self, BaseOptions, Budget, BudgetExceeded, CommitRequest, NoteSummary},
+    commit::{self, BaseOptions, Budget, CommitRequest, NoteSummary},
     refs::TrackedRefs,
     scan::EntryKind,
     sidecar::RepoRecord,
@@ -63,7 +64,10 @@ pub enum RepoFailure {
     /// wrapper's `before_publish` lease check. `changed_paths` is the
     /// stability pass's evidence for [`Gate::Unstable`].
     Refused {
+        /// The gates that fired, in the order they are reported.
         gates: Vec<Gate>,
+        /// The image paths that moved while the run was reading, for
+        /// [`Gate::Unstable`]; empty for every other gate.
         changed_paths: Vec<String>,
     },
     /// The run's byte budget was exhausted while streaming.
@@ -200,8 +204,11 @@ pub struct RepoPhases {
 /// the commit it built. Repo-relative paths in git's sorted order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RepoChanges {
+    /// Paths the commit adds.
     pub added: Vec<String>,
+    /// Paths the commit modifies.
     pub modified: Vec<String>,
+    /// Paths the commit deletes.
     pub deleted: Vec<String>,
 }
 
@@ -209,14 +216,19 @@ pub struct RepoChanges {
 /// and where its time went.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoReport {
+    /// The repository root, normalized like the mapping host paths.
     pub root: String,
     /// The full ref names of this image's chain in that repository.
     pub refs: TrackedRefs,
+    /// What the run did in this repository.
     pub outcome: RepoOutcome,
+    /// Human-readable notes the build and gates produced.
     pub notes: Vec<String>,
+    /// Where this repository's run spent its time.
     pub phases: RepoPhases,
     /// The gates that fired for this repository. The up-front gates are
-    /// known before the walk and live in [`SnapshotReport::gates`]; these
+    /// known before the walk and live in
+    /// [`SnapshotReport::gates`](super::SnapshotReport::gates); these
     /// are the ones that fired after the commit was built.
     pub gates: Vec<Gate>,
     /// Image paths the stability check found changed.

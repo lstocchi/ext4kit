@@ -22,9 +22,12 @@
 //! [`plan_snapshot`] is the CLI's dry run: the same checks, but every
 //! repository is only planned, and nothing is written.
 
-pub mod gate;
+// The gates and the JSON report are internal machinery: a wrapper sees
+// their results through the reports and `report_path`, never the gate
+// functions or the sidecar the report writer needs.
+mod gate;
 pub mod publish;
-pub mod report;
+mod report;
 
 use crate::error::{Error, UuidMismatch};
 use crate::events::{Events, Phase};
@@ -47,7 +50,7 @@ use std::{
 };
 
 pub use crate::error::Gate;
-pub use gate::{GateReport, stability_gates, state_gates};
+use gate::state_gates;
 pub use publish::{PlannedChanges, RepoChanges, RepoFailure, RepoOutcome, RepoPhases, RepoReport};
 
 /// The largest file one snapshot includes by default. The `snapshot` verb
@@ -295,14 +298,20 @@ pub struct SnapshotPlan {
 /// One repository's dry-run plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoPlan {
+    /// The repository root, normalized like the mapping host paths.
     pub root: String,
+    /// The full ref names of this image's chain in that repository.
     pub refs: TrackedRefs,
     /// Why this repository could not be planned; `changes` is then empty.
     pub failure: Option<RepoFailure>,
     /// What the commit would stream, leave out and keep.
     pub changes: PlannedChanges,
+    /// Human-readable notes the plan produced.
     pub notes: Vec<String>,
+    /// Where this repository's planning spent its time.
     pub phases: RepoPhases,
+    /// The label's base commit has no parent, so the repository had no
+    /// commits at create and `cherry-pick` has no HEAD to apply onto.
     pub unborn: bool,
 }
 

@@ -73,33 +73,6 @@ pub struct TrackingPrepared {
     repos: Vec<PendingRepo>,
 }
 
-impl TrackingPrepared {
-    /// The tracking label the image will use.
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-
-    /// The ref prefix this image's refs live under.
-    pub fn ref_namespace(&self) -> &str {
-        &self.ref_namespace
-    }
-
-    /// Whether files git ignores are part of the baseline.
-    pub fn include_ignored(&self) -> bool {
-        self.include_ignored
-    }
-
-    /// Every `--add` mapping, untracked ones included (`repo: None`).
-    pub fn mappings(&self) -> &[Mapping] {
-        &self.mappings
-    }
-
-    /// The repositories that need a base ref, in mapping order.
-    pub fn repos(&self) -> &[PendingRepo] {
-        &self.repos
-    }
-}
-
 /// One repository discovered through the mappings. Its root is
 /// normalized like the mapping host paths, so it compares equal to the
 /// `Mapping::repo` that produced it.
@@ -107,19 +80,6 @@ impl TrackingPrepared {
 pub struct PendingRepo {
     root: String,
     dirty_at_create: bool,
-}
-
-impl PendingRepo {
-    /// The repository root, normalized like the mapping host paths.
-    pub fn root(&self) -> &str {
-        &self.root
-    }
-
-    /// Whether the working tree was dirty at create time, which blocks
-    /// `cherry-pick` until the user commits or stashes.
-    pub fn dirty_at_create(&self) -> bool {
-        self.dirty_at_create
-    }
 }
 
 /// The output's existing sidecar, with whether it actually describes
@@ -857,7 +817,7 @@ fn announce_discard(output: &Path, reporter: &mut Reporter) {
 /// derived data, though, so a removal failure is a warning rather than a
 /// failed create.
 fn remove_tracking_files(output: &Path, reporter: &mut Reporter) -> Result<()> {
-    let report = snapshot::report::path_for(output);
+    let report = snapshot::report_path(output);
     match fs::remove_file(&report) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1515,16 +1475,16 @@ mod tests {
         assert!(old.is_none());
         let prepared = prepared.expect("a mapping inside a repository is tracked");
         // The default label is derived from the image name.
-        assert_eq!(prepared.label(), "out");
-        assert!(!prepared.include_ignored());
-        assert_eq!(prepared.repos().len(), 1);
+        assert_eq!(prepared.label, "out");
+        assert!(!prepared.include_ignored);
+        assert_eq!(prepared.repos.len(), 1);
         // Git and the fixture may spell the same root differently (8.3
         // short names on a Windows runner); compare spellings canonically.
         let expected = normalize_host_path(&repo.root);
-        assert!(same_repository(prepared.repos()[0].root(), &expected));
-        assert!(!prepared.repos()[0].dirty_at_create());
+        assert!(same_repository(&prepared.repos[0].root, &expected));
+        assert!(!prepared.repos[0].dirty_at_create);
         assert!(same_repository(
-            prepared.mappings()[0].repo.as_deref().unwrap(),
+            prepared.mappings[0].repo.as_deref().unwrap(),
             &expected
         ));
 
@@ -1532,7 +1492,7 @@ mod tests {
         std::fs::write(directory.path().join("b.txt"), "b\n").unwrap();
         let (prepared, _) =
             prepare_tracking(&sources, &output, &flags(), &mut Reporter::default()).unwrap();
-        assert!(prepared.unwrap().repos()[0].dirty_at_create());
+        assert!(prepared.unwrap().repos[0].dirty_at_create);
     }
 
     #[test]

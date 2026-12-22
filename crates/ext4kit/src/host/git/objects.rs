@@ -108,6 +108,11 @@ impl CatFileBatch {
     /// e.g. `HEAD~1:src/a.rs`), or `None` when it does not exist. A path
     /// containing `:` cannot be expressed in that syntax and reads as
     /// missing, which only costs the eol exception for that path.
+    ///
+    /// A run streams blobs through fast-import instead of reading them
+    /// back; this is the oracle the tests verify the streamed bytes
+    /// against.
+    #[cfg(test)]
     pub fn blob(&mut self, name: &str) -> Result<Option<Vec<u8>>> {
         let Some((kind, size)) = self.header(name)? else {
             return Ok(None);

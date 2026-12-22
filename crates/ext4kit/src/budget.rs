@@ -5,6 +5,9 @@
 //! whole when the `tracked` feature is off; a wrapper that handles a
 //! snapshot's budget handles a capture's the same way.
 
+// Re-exported by `crate::api`, so every item and field must be documented.
+#![warn(missing_docs)]
+
 use crate::text::escape_display;
 use std::fmt;
 

@@ -23,7 +23,7 @@ const VERSION: u64 = 1;
 
 /// The tracking record of one image.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Sidecar {
+pub(crate) struct Sidecar {
     pub tool: String,
     pub created_unix: u64,
     /// The filesystem `s_uuid` at create time, lowercase hex.
@@ -41,7 +41,7 @@ pub struct Sidecar {
 
 /// Per-repository facts the snapshot loop needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RepoRecord {
+pub(crate) struct RepoRecord {
     /// The repository root, normalized like the mapping host paths.
     pub root: String,
     /// The base commit written at create; lets snapshot restore
@@ -55,7 +55,7 @@ pub struct RepoRecord {
 
 impl Sidecar {
     /// The sidecar path for `image`.
-    pub fn path_for(image: &Path) -> PathBuf {
+    pub(crate) fn path_for(image: &Path) -> PathBuf {
         let mut name = image.as_os_str().to_os_string();
         name.push(".ext4kit-tracked");
         PathBuf::from(name)
@@ -65,7 +65,7 @@ impl Sidecar {
     /// [`Error::NotFound`] naming what its absence means; a malformed or
     /// future-version file is [`Error::InvalidInput`]; unknown fields are
     /// ignored.
-    pub fn load(image: &Path) -> Result<Self, Error> {
+    pub(crate) fn load(image: &Path) -> Result<Self, Error> {
         let path = Self::path_for(image);
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
@@ -238,7 +238,7 @@ impl Sidecar {
 
     /// Writes the sidecar atomically: a temporary file next to the image,
     /// flushed and synced, then renamed over the destination.
-    pub fn write(&self, image: &Path) -> Result<()> {
+    pub(crate) fn write(&self, image: &Path) -> Result<()> {
         let path = Self::path_for(image);
         let mut temp = path.clone().into_os_string();
         temp.push(".tmp");
@@ -256,13 +256,13 @@ impl Sidecar {
 }
 
 /// Formats a filesystem UUID as lowercase hex, the sidecar's `image_uuid`.
-pub use crate::ext4::reader::uuid_hex;
+pub(crate) use crate::ext4::reader::uuid_hex;
 
 /// Sanitizes a tracking label to a single ref-safe component, lower-cased:
 /// the loose-ref backend inherits NTFS and APFS case insensitivity, so
 /// `Out` and `out` would collide. A Windows reserved device name is also
 /// refused: it cannot become a loose-ref file there.
-pub fn sanitize_label(label: &str) -> Result<String, Error> {
+pub(crate) fn sanitize_label(label: &str) -> Result<String, Error> {
     let lowered = label.to_lowercase();
     // Only characters every shell reads literally: the label is
     // interpolated, unquoted, into the copy-pasteable git commands the
@@ -293,7 +293,7 @@ pub fn sanitize_label(label: &str) -> Result<String, Error> {
 /// the user asked for an image, not a label. Every character a ref
 /// component cannot hold becomes a dash, the shapes git refuses are
 /// repaired, and a reserved device name gains a trailing dash.
-pub fn derived_label(raw: &str) -> String {
+pub(crate) fn derived_label(raw: &str) -> String {
     let mut label: String = raw
         .to_lowercase()
         .chars()
