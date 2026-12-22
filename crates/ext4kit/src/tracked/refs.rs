@@ -1,25 +1,28 @@
 //! The tracked-ref layout, formatted in one place.
 //!
-//! Every ref ext4kit writes lives under [`DEFAULT_NAMESPACE`], one *chain*
-//! per label:
+//! Every ref ext4kit writes lives under a *namespace* — [`DEFAULT_NAMESPACE`]
+//! unless a wrapper such as sluice chose its own at create time — one
+//! *chain* per label:
 //!
 //! ```text
-//! refs/ext4kit/<label>/base
-//! refs/ext4kit/<label>/head
-//! refs/ext4kit/<label>/pending/<pid>-<random>      (scratch, one run)
-//! refs/ext4kit/<label>/previous/<unix-ts>/base|head (retired chain)
+//! <namespace>/<label>/base
+//! <namespace>/<label>/head
+//! <namespace>/<label>/pending/<pid>-<random>      (scratch, one run)
+//! <namespace>/<label>/previous/<unix-ts>/base|head (retired chain)
 //! ```
 //!
 //! No other module builds these names by hand: [`TrackedRefs`] hands the
 //! full names to a wrapper, and the helpers here are what the tracked
-//! layer uses internally. Keeping the layout in one module is what lets a
-//! later step make the namespace configurable without hunting for string
-//! literals.
+//! layer uses internally. Keeping the layout in one module is what lets
+//! the namespace be a parameter without hunting for string literals.
 
+use crate::error::Error;
 use crate::host::git::Repo;
+use crate::tracked::sidecar;
 use anyhow::Result;
 
-/// The ref prefix shared by every tracked image.
+/// The ref prefix a create uses when its caller chose none: the namespace
+/// of the `ext4kit` CLI and of every image it creates.
 pub const DEFAULT_NAMESPACE: &str = "refs/ext4kit";
 
 /// The two ref names a chain carries and retirement moves.
@@ -29,31 +32,43 @@ const CHAIN_NAMES: [&str; 2] = ["base", "head"];
 ///
 /// Every report that names a repository carries one, so a wrapper never
 /// formats a ref name. The *namespace* is the prefix shared by every
-/// label (`refs/ext4kit`); a *chain* is one label's refs under it
+/// label of one image (`refs/ext4kit`, or what a wrapper chose at
+/// create); a *chain* is one label's refs under it
 /// (`<namespace>/<label>/`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackedRefs {
-    /// The base commit create wrote: `refs/ext4kit/<label>/base`.
+    /// The namespace every chain of the image lives under, as recorded in
+    /// its sidecar: the default `refs/ext4kit`, or what a wrapper chose at
+    /// create.
+    pub namespace: String,
+    /// The base commit create wrote: `<namespace>/<label>/base`.
     pub base: String,
-    /// The tip of the snapshot chain: `refs/ext4kit/<label>/head`.
+    /// The tip of the snapshot chain: `<namespace>/<label>/head`.
     pub head: String,
     /// The whole chain, with its trailing slash, for listing or deleting
-    /// `previous/` and `pending/` with it: `refs/ext4kit/<label>/`.
+    /// `previous/` and `pending/` with it: `<namespace>/<label>/`.
     pub chain: String,
 }
 
 impl TrackedRefs {
     /// The ref names of `label` under the default namespace.
     pub fn for_label(label: &str) -> Self {
+        Self::in_namespace(DEFAULT_NAMESPACE, label)
+    }
+
+    /// The ref names of `label` under `namespace`, as recorded in the
+    /// sidecar of the image being snapshot, rebased or inspected.
+    pub fn in_namespace(namespace: &str, label: &str) -> Self {
         Self {
-            base: base_ref(label),
-            head: head_ref(label),
-            chain: chain_ref(label),
+            namespace: namespace.to_owned(),
+            base: base_ref(namespace, label),
+            head: head_ref(namespace, label),
+            chain: chain_ref(namespace, label),
         }
     }
 
     /// The namespace of the per-run scratch refs, a full prefix ending in
-    /// `/`: `refs/ext4kit/<label>/pending/`.
+    /// `/`: `<namespace>/<label>/pending/`.
     pub fn pending_prefix(&self) -> String {
         // `chain` already ends in `/`, so appending cannot double it.
         format!("{}pending/", self.chain)
@@ -67,33 +82,105 @@ impl TrackedRefs {
 
 /// The namespace as a full ref prefix ending in `/`, for listing every
 /// chain of every label.
-pub(crate) fn namespace_prefix() -> String {
-    format!("{DEFAULT_NAMESPACE}/")
+pub(crate) fn namespace_prefix(namespace: &str) -> String {
+    format!("{namespace}/")
 }
 
-/// The base ref of `label`.
-pub(crate) fn base_ref(label: &str) -> String {
-    format!("{DEFAULT_NAMESPACE}/{label}/base")
+/// The base ref of `label` under `namespace`.
+pub(crate) fn base_ref(namespace: &str, label: &str) -> String {
+    format!("{namespace}/{label}/base")
 }
 
-/// The head ref of `label`.
-pub(crate) fn head_ref(label: &str) -> String {
-    format!("{DEFAULT_NAMESPACE}/{label}/head")
+/// The head ref of `label` under `namespace`.
+pub(crate) fn head_ref(namespace: &str, label: &str) -> String {
+    format!("{namespace}/{label}/head")
 }
 
-/// The chain prefix of `label`, ending in `/`.
-pub(crate) fn chain_ref(label: &str) -> String {
-    format!("{DEFAULT_NAMESPACE}/{label}/")
+/// The chain prefix of `label` under `namespace`, ending in `/`.
+pub(crate) fn chain_ref(namespace: &str, label: &str) -> String {
+    format!("{namespace}/{label}/")
 }
 
-/// Whether any `base` or `head` ref of `label` exists, compared
-/// case-insensitively: the loose-ref backend inherits NTFS and APFS case
-/// insensitivity, so `Out` and `out` collide even though labels are
-/// lower-cased when written.
-pub(crate) fn label_in_use(repo: &Repo, label: &str) -> Result<bool> {
-    let wanted = [base_ref(label), head_ref(label)];
+/// Namespaces a chosen one may neither equal nor nest under: git's own ref
+/// families, where a chain would become branches, tags or notes that git
+/// lists, fetches or pushes, and the default namespace, so a custom chain
+/// never shows up in a listing of the default one.
+const RESERVED_NAMESPACES: [&str; 6] = [
+    "refs/heads",
+    "refs/tags",
+    "refs/remotes",
+    "refs/notes",
+    "refs/stash",
+    DEFAULT_NAMESPACE,
+];
+
+/// Sanitizes a namespace a wrapper chose: `refs/` followed by one or more
+/// ref-safe components, with no trailing `/`, lower-cased like a label
+/// (the loose-ref backend folds case on NTFS and APFS). A namespace that
+/// could not become a ref prefix, or that equals or nests under one of
+/// git's ref families or the default namespace, is
+/// [`Error::InvalidInput`], refused at create time before any image is
+/// written. Reserved prefixes compare by whole components, so
+/// `refs/heads-x` is allowed.
+pub fn sanitize_namespace(namespace: &str) -> Result<String, Error> {
+    const PREFIX: &str = "refs/";
+    let invalid = |why: String| Error::InvalidInput(format!("ref namespace {namespace:?} {why}"));
+    let Some(rest) = namespace.strip_prefix(PREFIX) else {
+        return Err(invalid(format!("must start with {PREFIX:?}")));
+    };
+    if rest.is_empty() {
+        return Err(invalid(format!("needs a component after {PREFIX:?}")));
+    }
+    if rest.ends_with('/') {
+        return Err(invalid("must not end in \"/\"".to_owned()));
+    }
+    for component in rest.split('/') {
+        // `sanitize_label` checks exactly the shapes a ref component
+        // cannot have; a namespace is only a chain of them. `refs/`
+        // itself is never checked, so its fixed spelling stands. The
+        // error is rebuilt so it names the namespace, not a label.
+        sidecar::sanitize_label(component).map_err(|_| {
+            invalid(format!(
+                "has the component {component:?}, which is not usable in a git ref: use \
+                 letters, digits, dots, dashes and underscores, and avoid reserved device \
+                 names like con or aux"
+            ))
+        })?;
+    }
+    let lowered = namespace.to_lowercase();
+    if let Some(reserved) = RESERVED_NAMESPACES.iter().find(|reserved| {
+        lowered
+            .strip_prefix(**reserved)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+    }) {
+        return Err(invalid(format!(
+            "overlaps {reserved}, which git or ext4kit already uses; choose a namespace \
+             outside it, such as refs/<tool>"
+        )));
+    }
+    Ok(lowered)
+}
+
+/// Checks a namespace read back from a sidecar: the default, or one
+/// [`sanitize_namespace`] accepts unchanged. A hand-edited sidecar must not
+/// steer snapshots into `refs/heads` or another reserved family.
+pub(crate) fn validate_recorded_namespace(namespace: &str) -> Result<(), Error> {
+    if namespace == DEFAULT_NAMESPACE || sanitize_namespace(namespace)? == namespace {
+        return Ok(());
+    }
+    Err(Error::InvalidInput(format!(
+        "ref namespace {namespace:?} is not in the form create records (lower-case)"
+    )))
+}
+
+/// Whether any `base` or `head` ref of `label` exists under `namespace`,
+/// compared case-insensitively: the loose-ref backend inherits NTFS and
+/// APFS case insensitivity, so `Out` and `out` collide even though labels
+/// are lower-cased when written.
+pub(crate) fn label_in_use(repo: &Repo, namespace: &str, label: &str) -> Result<bool> {
+    let wanted = [base_ref(namespace, label), head_ref(namespace, label)];
     Ok(repo
-        .refs_with_prefix(&namespace_prefix())?
+        .refs_with_prefix(&namespace_prefix(namespace))?
         .iter()
         .any(|name| {
             wanted
@@ -146,7 +233,7 @@ pub(crate) fn previous_creation(
 }
 
 /// Moves `label`'s `base` and `head` refs to
-/// `refs/ext4kit/<label>/previous/<timestamp>/` in one transaction and
+/// `<namespace>/<label>/previous/<timestamp>/` in one transaction and
 /// returns the moved `(ref, sha)` pairs. These refs have no reflog
 /// (nothing outside heads, remotes and notes does), so the move is the
 /// only recovery path for unapplied agent work; see
@@ -154,10 +241,11 @@ pub(crate) fn previous_creation(
 /// [`previous_creation`] for the shared naming.
 pub(crate) fn move_to_previous(
     repo: &Repo,
+    namespace: &str,
     label: &str,
     timestamp: u64,
 ) -> Result<Vec<(String, String)>> {
-    let refs = TrackedRefs::for_label(label);
+    let refs = TrackedRefs::in_namespace(namespace, label);
     let timestamp = next_previous_generation(repo, &refs, timestamp)?;
     let mut existing: Vec<(&str, String)> = Vec::new();
     for name in CHAIN_NAMES {
@@ -210,20 +298,90 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_honours_a_custom_namespace() {
+        let refs = TrackedRefs::in_namespace("refs/sluice", "out");
+        assert_eq!(refs.namespace, "refs/sluice");
+        assert_eq!(refs.base, "refs/sluice/out/base");
+        assert_eq!(refs.head, "refs/sluice/out/head");
+        assert_eq!(refs.chain, "refs/sluice/out/");
+        assert_eq!(refs.pending_prefix(), "refs/sluice/out/pending/");
+    }
+
+    #[test]
+    fn namespaces_are_validated_like_labels() {
+        assert_eq!(sanitize_namespace("refs/sluice").unwrap(), "refs/sluice");
+        assert_eq!(
+            sanitize_namespace("refs/Sluice/Sub").unwrap(),
+            "refs/sluice/sub"
+        );
+        // Reserved prefixes compare by whole components.
+        for near_miss in ["refs/heads-x", "refs/ext4kit-x", "refs/tagsx"] {
+            assert_eq!(sanitize_namespace(near_miss).unwrap(), near_miss);
+        }
+        for bad in [
+            "",
+            "refs",
+            "refs/",
+            "heads/x",
+            "sluice",
+            "refs/x/",
+            "refs/a//b",
+            "refs/..",
+            "refs/-dash",
+            "refs/.hidden",
+            "refs/ends.",
+            "refs/x.lock",
+            "refs/a.lock",
+            "refs/a..b",
+            "refs/a b",
+            "refs/con",
+            "refs/a/b.lock",
+            "refs/heads",
+            "refs/heads/x",
+            "refs/Heads/x",
+            "refs/tags/x",
+            "refs/remotes/o/x",
+            "refs/notes/x",
+            "refs/stash",
+            "refs/ext4kit",
+            "refs/ext4kit/x",
+        ] {
+            let error = sanitize_namespace(bad).expect_err(bad);
+            assert!(
+                matches!(error, Error::InvalidInput(_)),
+                "{bad:?}: {error:?}"
+            );
+            assert!(
+                !error.to_string().contains("label"),
+                "the error names the namespace: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_recorded_namespace_is_the_default_or_a_sanitized_one() {
+        assert!(validate_recorded_namespace(DEFAULT_NAMESPACE).is_ok());
+        assert!(validate_recorded_namespace("refs/sluice").is_ok());
+        for bad in ["refs/heads", "refs/Sluice", "", "refs/ext4kit/x"] {
+            assert!(validate_recorded_namespace(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn labels_are_checked_case_insensitively_and_refs_move_to_previous() {
         let Some((_directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
             return;
         };
         let parent = repo.head_commit().unwrap().unwrap();
         commit(&repo, "refs/ext4kit/out/base", &parent, "base");
-        assert!(label_in_use(&repo, "out").unwrap());
-        assert!(label_in_use(&repo, "OUT").unwrap());
-        assert!(!label_in_use(&repo, "other").unwrap());
+        assert!(label_in_use(&repo, DEFAULT_NAMESPACE, "out").unwrap());
+        assert!(label_in_use(&repo, DEFAULT_NAMESPACE, "OUT").unwrap());
+        assert!(!label_in_use(&repo, DEFAULT_NAMESPACE, "other").unwrap());
 
-        let moved = move_to_previous(&repo, "out", 1_700_000_000).unwrap();
+        let moved = move_to_previous(&repo, DEFAULT_NAMESPACE, "out", 1_700_000_000).unwrap();
         assert_eq!(moved.len(), 1);
         assert_eq!(moved[0].0, "refs/ext4kit/out/previous/1700000000/base");
-        assert!(!label_in_use(&repo, "out").unwrap());
+        assert!(!label_in_use(&repo, DEFAULT_NAMESPACE, "out").unwrap());
         assert_eq!(
             repo.rev_parse_optional("refs/ext4kit/out/previous/1700000000/base")
                 .unwrap()
@@ -234,7 +392,7 @@ mod tests {
         // A second generation inside the same second must not overwrite
         // the first: it lands in the next timestamp instead.
         commit(&repo, "refs/ext4kit/out/base", &parent, "again");
-        let again = move_to_previous(&repo, "out", 1_700_000_000).unwrap();
+        let again = move_to_previous(&repo, DEFAULT_NAMESPACE, "out", 1_700_000_000).unwrap();
         assert_eq!(again.len(), 1);
         assert_eq!(again[0].0, "refs/ext4kit/out/previous/1700000001/base");
         assert!(

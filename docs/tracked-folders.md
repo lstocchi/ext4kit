@@ -7,7 +7,15 @@ new commit on the label's chain. The agent's work inside the VM can then be
 reviewed and applied with ordinary git commands, without mounting the image.
 
 Tracking is local to the clone: every ref lives under
-`refs/ext4kit/<label>/`, so git neither fetches nor pushes it. ext4kit
+`refs/ext4kit/<label>/`, so git neither fetches nor pushes it. A wrapper
+embedding the library can choose another namespace at create time
+(`TrackingOptions::ref_namespace`, recorded in the sidecar); the CLI
+always uses the default. A chosen namespace is
+`refs/` plus one or more ref-safe components, lower-cased, and must not
+equal or nest under `refs/heads`, `refs/tags`, `refs/remotes`,
+`refs/notes`, `refs/stash` or `refs/ext4kit` (`refs/heads-x` is fine);
+anything else is refused before the image is written. The sidecar must
+record the namespace, and a snapshot refuses one that lacks it. ext4kit
 writes no git object itself; it drives `git` (`fast-import`,
 `hash-object`, `cat-file`, `update-ref`, ...) and inherits the repository's
 object format and configuration.

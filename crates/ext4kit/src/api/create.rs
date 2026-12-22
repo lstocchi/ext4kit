@@ -262,6 +262,16 @@ pub struct TrackingOptions {
     /// The label of the tracking refs; `None` derives it from the image
     /// file name.
     pub label: Option<String>,
+    /// The ref prefix the image's refs live under, such as
+    /// `refs/sluice`; `None` uses the default, `refs/ext4kit`. The choice
+    /// is recorded in the sidecar, so snapshot, rebase and inspect follow
+    /// it without their own option.
+    ///
+    /// The value is lower-cased and must be `refs/` plus ref-safe
+    /// components, outside `refs/heads`, `refs/tags`, `refs/remotes`,
+    /// `refs/notes`, `refs/stash` and `refs/ext4kit`; anything else is
+    /// [`Error::InvalidInput`] before the image is written.
+    pub ref_namespace: Option<String>,
     /// Include gitignored paths in the baseline and every snapshot.
     pub include_ignored: bool,
     /// Keep the image when tracking fails after it was written, instead of
@@ -433,6 +443,7 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport, Er
         TrackingFlags {
             track: tracking.is_some(),
             label: tracking.and_then(|tracking| tracking.label.clone()),
+            ref_namespace: tracking.and_then(|tracking| tracking.ref_namespace.clone()),
             include_ignored: tracking.is_some_and(|tracking| tracking.include_ignored),
             replace_mounted: options.replace.replace_mounted,
             discard_unsnapshotted: options.replace.discard_unsnapshotted,
@@ -836,7 +847,7 @@ fn finish_or_warn(
 /// Turns the tracking layer's result into the API's.
 #[cfg(feature = "tracked")]
 fn tracking_report(finished: FinishedTracking) -> TrackingReport {
-    let refs = TrackedRefs::for_label(&finished.label);
+    let refs = TrackedRefs::in_namespace(&finished.ref_namespace, &finished.label);
     TrackingReport {
         label: finished.label,
         sidecar_path: finished.sidecar_path,
@@ -1506,6 +1517,309 @@ mod tests {
             Some(base.base_commit.clone())
         );
         assert_eq!(fs_uuid_hex, Sidecar::load(&output).unwrap().image_uuid);
+    }
+
+    /// A wrapper that chooses its own namespace gets its refs there, the
+    /// sidecar records the choice, and inspect reports it — without an
+    /// option on any later call.
+    #[cfg(feature = "tracked")]
+    #[test]
+    fn a_chosen_ref_namespace_holds_the_refs_and_is_recorded() {
+        use crate::api::tracking_info;
+
+        let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let output_directory = tempfile::tempdir().unwrap();
+        let output = output_directory.path().join("out.img");
+        let options = CreateOptions {
+            host_paths: vec![HostPath::new(repository.path(), "/opt")],
+            size_mib: Some(16),
+            tracking: Some(TrackingOptions {
+                ref_namespace: Some("refs/sluice".to_owned()),
+                allow_untracked: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let report = create(&output, &options).unwrap();
+        let tracking = report.tracking.expect("the create is tracked");
+        let base = &tracking.repos[0];
+        assert_eq!(base.refs.base, "refs/sluice/out/base");
+        assert_eq!(base.refs.head, "refs/sluice/out/head");
+        assert_eq!(base.refs.chain, "refs/sluice/out/");
+        assert_eq!(
+            repo.rev_parse_optional(&base.refs.base).unwrap(),
+            Some(base.base_commit.clone())
+        );
+        assert!(
+            refs_with_prefix(&repo, "refs/ext4kit/").is_empty(),
+            "the default namespace must stay untouched"
+        );
+
+        let sidecar = Sidecar::load(&output).unwrap();
+        assert_eq!(sidecar.ref_namespace, "refs/sluice");
+
+        let info = tracking_info(&output).unwrap().expect("the sidecar exists");
+        assert_eq!(info.ref_namespace, "refs/sluice");
+        assert_eq!(info.repos[0].refs.base, "refs/sluice/out/base");
+    }
+
+    #[cfg(feature = "tracked")]
+    fn refs_with_prefix(repo: &crate::host::git::Repo, prefix: &str) -> Vec<String> {
+        repo.refs_with_prefix(prefix).unwrap()
+    }
+
+    #[cfg(feature = "tracked")]
+    fn options_in_namespace(source: &Path, namespace: &str) -> CreateOptions {
+        CreateOptions {
+            host_paths: vec![HostPath::new(source, "/opt")],
+            size_mib: Some(16),
+            tracking: Some(TrackingOptions {
+                ref_namespace: Some(namespace.to_owned()),
+                allow_untracked: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Rewrites `/opt/<repository>/a.txt` in the image, the way a guest
+    /// would, so the next snapshot has something to publish.
+    #[cfg(feature = "tracked")]
+    fn change_a_txt(output: &Path, repository: &Path) {
+        let name = repository.file_name().unwrap().to_str().unwrap();
+        let mut builder = Ext4ImageBuilder::open(output).unwrap();
+        builder
+            .write_path(
+                &format!("/opt/{name}/a.txt"),
+                &b"changed\n"[..],
+                8,
+                crate::vfs::edit::EntryAttributes::default(),
+            )
+            .unwrap();
+        builder.write_to_file(output.to_str().unwrap()).unwrap();
+    }
+
+    /// Every invalid namespace is refused as input before anything exists:
+    /// no image, no sidecar and no new ref.
+    #[cfg(feature = "tracked")]
+    #[test]
+    fn an_invalid_ref_namespace_writes_nothing() {
+        let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let output_directory = tempfile::tempdir().unwrap();
+        let output = output_directory.path().join("out.img");
+        let refs_before = refs_with_prefix(&repo, "refs/");
+        for namespace in [
+            "refs",
+            "refs/",
+            "heads/x",
+            "refs/x/",
+            "refs/heads",
+            "refs/heads/x",
+            "refs/tags/x",
+            "refs/remotes/o/x",
+            "refs/notes/x",
+            "refs/stash",
+            "refs/ext4kit",
+            "refs/ext4kit/x",
+            "refs/a..b",
+            "refs/a b",
+            "refs/a.lock",
+        ] {
+            let error = create(&output, &options_in_namespace(repository.path(), namespace))
+                .expect_err(namespace);
+            assert!(
+                matches!(error, Error::InvalidInput(_)),
+                "{namespace:?}: {error:?}"
+            );
+            assert!(!output.exists(), "{namespace:?} wrote an image");
+            assert!(!Sidecar::path_for(&output).exists(), "{namespace:?}");
+            assert_eq!(
+                refs_with_prefix(&repo, "refs/"),
+                refs_before,
+                "{namespace:?}"
+            );
+        }
+        // The near miss shares a prefix with refs/heads but not a component.
+        let report = create(
+            &output,
+            &options_in_namespace(repository.path(), "refs/heads-x"),
+        )
+        .expect("refs/heads-x is outside refs/heads");
+        assert_eq!(
+            report.tracking.unwrap().repos[0].refs.base,
+            "refs/heads-x/out/base"
+        );
+    }
+
+    /// The whole chain under a custom namespace: create, a snapshot that
+    /// publishes, and a re-create that retires the chain. No ref ever
+    /// lands in the default namespace.
+    #[cfg(feature = "tracked")]
+    #[test]
+    fn a_custom_namespace_holds_the_whole_chain() {
+        let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let output_directory = tempfile::tempdir().unwrap();
+        let output = output_directory.path().join("out.img");
+        let options = options_in_namespace(repository.path(), "refs/sluice");
+        create(&output, &options).unwrap();
+
+        change_a_txt(&output, repository.path());
+        let report = crate::api::snapshot(&output, &Default::default()).unwrap();
+        let repo_report = &report.repos[0];
+        assert_eq!(repo_report.refs.head, "refs/sluice/out/head");
+        let crate::api::RepoOutcome::Published(head) = &repo_report.outcome else {
+            panic!("the change publishes: {:?}", repo_report.outcome);
+        };
+        assert_eq!(
+            repo.rev_parse_optional("refs/sluice/out/head")
+                .unwrap()
+                .as_ref(),
+            Some(head)
+        );
+
+        // Re-creating over the tracked image retires its chain within the
+        // namespace the old sidecar recorded.
+        let recreated = create(&output, &options).unwrap();
+        let retired = recreated.retired.expect("the old image was tracked");
+        assert!(
+            retired
+                .previous
+                .iter()
+                .all(|(name, _)| name.starts_with("refs/sluice/out/previous/")),
+            "{:?}",
+            retired.previous
+        );
+        assert!(
+            retired
+                .previous
+                .iter()
+                .any(|(name, sha)| name.ends_with("/head") && sha == head),
+            "the published head is kept under previous/: {:?}",
+            retired.previous
+        );
+        assert!(
+            repo.rev_parse_optional("refs/sluice/out/base")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            refs_with_prefix(&repo, "refs/ext4kit/").is_empty(),
+            "{:?}",
+            refs_with_prefix(&repo, "refs/ext4kit/")
+        );
+    }
+
+    /// A re-create under another namespace does not inherit the old
+    /// image's exemption: a same-named chain there belongs to someone
+    /// else, and the refusal comes before the old image is retired.
+    #[cfg(feature = "tracked")]
+    #[test]
+    fn a_label_taken_in_the_new_namespace_is_refused_before_retiring() {
+        let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let output_directory = tempfile::tempdir().unwrap();
+        let output = output_directory.path().join("out.img");
+        let old = create(&output, &options_for(repository.path(), "/opt", false)).unwrap();
+        let old_base = old.tracking.unwrap().repos[0].base_commit.clone();
+        // Another image's chain under the namespace the re-create asks for.
+        repo.update_ref_stdin(&format!("create refs/sluice/out/base {old_base}\n"))
+            .unwrap();
+        let image_before = fs::read(&output).unwrap();
+
+        let error = create(
+            &output,
+            &options_in_namespace(repository.path(), "refs/sluice"),
+        )
+        .expect_err("the label is taken in refs/sluice");
+        assert!(matches!(error, Error::TrackingRefused(_)), "{error:?}");
+        assert_eq!(
+            fs::read(&output).unwrap(),
+            image_before,
+            "the old image survives"
+        );
+        assert_eq!(
+            repo.rev_parse_optional("refs/ext4kit/out/base").unwrap(),
+            Some(old_base),
+            "the old chain was not retired"
+        );
+        assert!(
+            refs_with_prefix(&repo, "refs/ext4kit/out/previous/").is_empty(),
+            "nothing moved to previous/"
+        );
+    }
+
+    /// Re-creating a default-namespace image under another namespace
+    /// retires the old chain where the old sidecar put it, and starts the
+    /// new chain in the new namespace: refs never move between namespaces.
+    #[cfg(feature = "tracked")]
+    #[test]
+    fn a_recreate_in_another_namespace_retires_in_the_old_one() {
+        let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let output_directory = tempfile::tempdir().unwrap();
+        let output = output_directory.path().join("out.img");
+        create(&output, &options_for(repository.path(), "/opt", false)).unwrap();
+        change_a_txt(&output, repository.path());
+        let report = crate::api::snapshot(&output, &Default::default()).unwrap();
+        let crate::api::RepoOutcome::Published(head) = &report.repos[0].outcome else {
+            panic!("the change publishes: {:?}", report.repos[0].outcome);
+        };
+        assert_eq!(report.repos[0].refs.head, "refs/ext4kit/out/head");
+
+        let recreated = create(
+            &output,
+            &options_in_namespace(repository.path(), "refs/sluice"),
+        )
+        .unwrap();
+
+        let retired = recreated.retired.expect("the old image was tracked");
+        assert!(
+            retired
+                .previous
+                .iter()
+                .all(|(name, _)| name.starts_with("refs/ext4kit/out/previous/")),
+            "{:?}",
+            retired.previous
+        );
+        assert!(
+            retired
+                .previous
+                .iter()
+                .any(|(name, sha)| name.ends_with("/head") && sha == head),
+            "the published head is kept under previous/: {:?}",
+            retired.previous
+        );
+        let kept = refs_with_prefix(&repo, "refs/ext4kit/out/previous/");
+        assert_eq!(kept.len(), retired.previous.len(), "{kept:?}");
+        assert_eq!(
+            repo.rev_parse_optional("refs/ext4kit/out/base").unwrap(),
+            None
+        );
+        assert_eq!(
+            repo.rev_parse_optional("refs/ext4kit/out/head").unwrap(),
+            None
+        );
+
+        let new_base = &recreated.tracking.expect("the create is tracked").repos[0];
+        assert_eq!(new_base.refs.base, "refs/sluice/out/base");
+        assert_eq!(
+            repo.rev_parse_optional("refs/sluice/out/base").unwrap(),
+            Some(new_base.base_commit.clone())
+        );
+        assert!(
+            refs_with_prefix(&repo, "refs/sluice/out/previous/").is_empty(),
+            "nothing was retired into the new namespace"
+        );
+        assert_eq!(Sidecar::load(&output).unwrap().ref_namespace, "refs/sluice");
     }
 
     /// An exact target is recorded as the image path it landed at, so a

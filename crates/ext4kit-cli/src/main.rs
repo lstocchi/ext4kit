@@ -318,6 +318,7 @@ fn main() -> ExitCode {
             root_owner,
             tracking: track.then_some(TrackingOptions {
                 label,
+                ref_namespace: None,
                 include_ignored,
                 allow_untracked: true,
             }),
@@ -724,7 +725,8 @@ fn run_snapshot(
         }
         eprintln!("snapshot finished in {:.1}s", report.elapsed.as_secs_f32());
     }
-    print_review(&report.label, &report.review);
+    // Every repository of one image shares the same chain names.
+    print_review(report.repos.first().map(|repo| &repo.refs), &report.review);
 
     if report.is_complete() {
         Ok(ExitCode::SUCCESS)
@@ -971,7 +973,7 @@ fn footer_note(text: &str) {
 /// The commands come from the report, so the library owns their shape and
 /// the CLI only renders them. Every command names its repository with
 /// `-C`, so the lines run from any directory and from either shell.
-fn print_review(label: &str, review: &[ReviewCommand]) {
+fn print_review(refs: Option<&api::TrackedRefs>, review: &[ReviewCommand]) {
     for command in review {
         for line in &command.lines {
             match line {
@@ -980,8 +982,9 @@ fn print_review(label: &str, review: &[ReviewCommand]) {
             }
         }
     }
-    if !review.is_empty() {
-        let refs = api::TrackedRefs::for_label(label);
+    // The refs come from the report, so an image whose wrapper chose its
+    // own namespace gets its real chain named, not the default one.
+    if let Some(refs) = refs.filter(|_| !review.is_empty()) {
         println!(
             "Cleanup: the per-run scratch refs under {} are already \
              removed; {} is local to this clone, so git neither fetches nor pushes it.",

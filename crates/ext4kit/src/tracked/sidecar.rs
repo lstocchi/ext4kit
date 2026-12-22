@@ -29,6 +29,10 @@ pub struct Sidecar {
     /// The filesystem `s_uuid` at create time, lowercase hex.
     pub image_uuid: String,
     pub label: String,
+    /// The ref prefix this image's refs live under, chosen at create
+    /// time; a sidecar written without one predates the option and uses
+    /// the default.
+    pub ref_namespace: String,
     pub include_ignored: bool,
     pub mappings: Vec<Mapping>,
     /// One record per repository, in mapping order.
@@ -41,7 +45,7 @@ pub struct RepoRecord {
     /// The repository root, normalized like the mapping host paths.
     pub root: String,
     /// The base commit written at create; lets snapshot restore
-    /// `refs/ext4kit/<label>/base` if the user deleted the ref while the
+    /// `<namespace>/<label>/base` if the user deleted the ref while the
     /// object still exists.
     pub base_commit: String,
     /// The working tree was dirty at create, which blocks `cherry-pick`
@@ -97,6 +101,21 @@ impl Sidecar {
                 path.display()
             )));
         }
+        // The namespace decides which refs every later call touches, so it
+        // is required rather than defaulted, and checked like create checks
+        // a chosen one: a hand-edited value must not point at `refs/heads`.
+        let namespace = value
+            .get("ref_namespace")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Error::InvalidInput(format!("{} has no ref_namespace", path.display()))
+            })?;
+        super::refs::validate_recorded_namespace(namespace).map_err(|error| {
+            Error::InvalidInput(format!(
+                "{} is not a valid sidecar: {error}",
+                path.display()
+            ))
+        })?;
         Ok(Self::from_value(&value))
     }
 
@@ -172,6 +191,7 @@ impl Sidecar {
                 .unwrap_or(0),
             image_uuid: string("image_uuid"),
             label: string("label"),
+            ref_namespace: string("ref_namespace"),
             include_ignored: value
                 .get("include_ignored")
                 .and_then(Value::as_bool)
@@ -188,6 +208,7 @@ impl Sidecar {
             "created_unix": self.created_unix,
             "image_uuid": self.image_uuid,
             "label": self.label,
+            "ref_namespace": self.ref_namespace,
             "include_ignored": self.include_ignored,
             "mappings": self
                 .mappings
@@ -338,6 +359,7 @@ mod tests {
             created_unix: 1_700_000_000,
             image_uuid: "6f1c".to_owned(),
             label: "out".to_owned(),
+            ref_namespace: crate::tracked::refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             mappings: vec![Mapping {
                 host: "C:/src".to_owned(),
@@ -369,6 +391,40 @@ mod tests {
             .unwrap()
             .insert("from_the_future".to_owned(), json!(true));
         assert_eq!(Sidecar::from_value(&value), sample());
+    }
+
+    /// Writes `value` as the sidecar of a fresh image path and loads it.
+    fn load_value(value: &Value) -> Result<Sidecar, Error> {
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("out.img");
+        fs::write(Sidecar::path_for(&image), value.to_string()).unwrap();
+        Sidecar::load(&image)
+    }
+
+    #[test]
+    fn a_sidecar_without_a_namespace_is_refused() {
+        let mut value = sample().to_value();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("ref_namespace")
+            .unwrap();
+        let error = load_value(&value).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
+        assert!(error.to_string().contains("ref_namespace"), "{error}");
+    }
+
+    #[test]
+    fn a_sidecar_naming_a_reserved_namespace_is_refused() {
+        for namespace in ["refs/heads", "refs/ext4kit/x", "", "refs/Sluice"] {
+            let mut value = sample().to_value();
+            value["ref_namespace"] = Value::from(namespace);
+            let error = load_value(&value).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput(_)), "{namespace:?}");
+        }
+        let mut value = sample().to_value();
+        value["ref_namespace"] = Value::from("refs/sluice");
+        assert_eq!(load_value(&value).unwrap().ref_namespace, "refs/sluice");
     }
 
     #[test]
