@@ -6,8 +6,8 @@
 //! above the filesystem and tracked layers and deliberately hold no
 //! filesystem format knowledge of their own.
 //!
-//! [`create`] writes an image, with its tracking baseline when the
-//! `tracked` feature is on; [`snapshot`] and [`plan_snapshot`] append to
+//! [`create()`] writes an image, with its tracking baseline when the
+//! `tracked` feature is on; [`snapshot()`] and [`plan_snapshot`] append to
 //! the tracking chain or plan it; [`capture_working_tree`] turns a host
 //! checkout into a commit and [`rebase`] restarts the chain from it;
 //! [`image_state`] and [`tracking_info`] inspect an image without changing
@@ -20,10 +20,17 @@
 //! layer below builds its refusals where they fire.
 //!
 //! The `tracked` feature gates everything that needs git tracking:
-//! [`snapshot`], [`plan_snapshot`], [`capture_working_tree`], [`rebase`],
+//! [`snapshot()`], [`plan_snapshot`], [`capture_working_tree`], [`rebase`],
 //! [`tracking_info`], [`TrackedRefs`] and the tracking options and reports
-//! of [`create`]. The `oci` feature gates [`BaseImage`] and
+//! of [`create()`]. The `oci` feature gates [`BaseImage`] and
 //! [`CreateOptions::base`].
+
+// This module and the vocabulary it re-exports (`crate::error`,
+// `crate::events`, `crate::budget`, `TrackedRefs`, `ImageState`, `Mapping`)
+// are the surface a wrapper compiles against, so every item and field of
+// it must carry a doc comment; `crate::tracked` sets the same lint for
+// the reports a wrapper reads.
+#![warn(missing_docs)]
 
 pub mod create;
 pub mod inspect;

@@ -4,6 +4,10 @@
 
 It is intended to make application files available to Linux VMs through ext4 disk images rather than shared folders.
 
+The `ext4kit` crate is a library first — the binary is a thin CLI over its
+`api` module, which wrappers embed to create and snapshot images
+in-process. See [Using ext4kit as a library](docs/library.md).
+
 ## Status
 
 The formatter supports files, directories, symlinks, special nodes, extents, POSIX metadata, xattrs, POSIX ACLs, host-directory traversal, streaming OCI image import, and tracked folders: a git baseline per repository plus snapshots of the image's state that can be reviewed with `git diff` and applied with `git cherry-pick`.
@@ -204,6 +208,7 @@ the `--from` tests on Linux.
 
 ## Documentation
 
+- [Using ext4kit as a library](docs/library.md)
 - [Architecture](docs/architecture.md)
 - [Supported features](docs/supported-features.md)
 - [Editing images](docs/editing.md)

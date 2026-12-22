@@ -16,7 +16,7 @@
 //! implementations in line.
 
 use super::{
-    commit::{Budget, BudgetExceeded},
+    commit::Budget,
     names::{self, NameClass},
     normalize_host_path,
     refs::{self, TrackedRefs},
@@ -26,6 +26,7 @@ use super::{
 };
 use crate::events::{Events, Phase, Reporter, Warning};
 use crate::{
+    budget::BudgetExceeded,
     error::{Error, RebaseRefusal},
     host::git::{
         IndexEntry, RawChange, Repo, StatusEntry, TreeEntry, git_available, worktree_path,
@@ -68,8 +69,11 @@ pub struct CaptureOptions {
 /// What kind of change one path is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeKind {
+    /// The path did not exist at `HEAD`.
     Added,
+    /// The path exists at `HEAD` with different content.
     Modified,
+    /// The path no longer exists in the working tree.
     Deleted,
 }
 
@@ -78,6 +82,7 @@ pub enum ChangeKind {
 pub struct ChangedPath {
     /// The repository-relative path, lossily decoded for display.
     pub path: String,
+    /// What kind of change the path is.
     pub kind: ChangeKind,
     /// The blob the path holds after the capture; `None` for a deletion.
     pub blob: Option<String>,
@@ -315,8 +320,11 @@ pub struct RebaseReport {
 /// One repository's rebase result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoRebase {
+    /// The repository root, normalized like the mapping host paths.
     pub root: String,
+    /// The full ref names of this image's chain in that repository.
     pub refs: TrackedRefs,
+    /// What the rebase did in this repository.
     pub outcome: RebaseOutcome,
 }
 
@@ -325,8 +333,11 @@ pub struct RepoRebase {
 pub enum RebaseOutcome {
     /// The base moved; the old chain is recoverable under `previous/` at
     /// the listed `(ref, sha)` pairs.
-    Rebased { previous: Vec<(String, String)> },
-    /// Nothing in this repository moved.
+    Rebased {
+        /// The retired `(ref, sha)` pairs moved under `previous/`.
+        previous: Vec<(String, String)>,
+    },
+    /// The rebase did not happen in this repository; nothing moved.
     Failed(RebaseFailure),
 }
 
@@ -335,6 +346,7 @@ pub enum RebaseOutcome {
 pub enum RebaseFailure {
     /// `base` no longer held `expected`, so the transaction moved nothing.
     BaseMoved {
+        /// The base commit the caller saw when it captured.
         expected: String,
         /// The value read back after the failure; `None` when the ref is
         /// gone.
@@ -574,7 +586,7 @@ fn git_failure(error: anyhow::Error) -> RebaseFailure {
 }
 
 fn remove_snapshot_report(image: &Path, reporter: &mut Reporter) {
-    let path = super::snapshot::report::path_for(image);
+    let path = super::snapshot::report_path(image);
     match fs::remove_file(&path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}

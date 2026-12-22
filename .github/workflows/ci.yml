@@ -35,6 +35,12 @@ jobs:
       - run: cargo clippy -p ext4kit --all-targets --no-default-features --features oci
       - run: cargo clippy -p ext4kit --all-targets --no-default-features --features tracked
       - run: bash scripts/check-library-silence.sh
+      # The wrapper lands on the `api` page; a broken intra-doc link or an
+      # ambiguous `[`create`]` there is a broken doc site, so it fails the
+      # build like any other warning.
+      - run: cargo doc -p ext4kit --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   test:
     name: test (${{ matrix.os }})
@@ -68,6 +74,13 @@ jobs:
         run: cargo test --test '*'
       - name: Doc tests
         run: cargo test --doc
+      # The wrapper round trip a real embedder performs, against the same
+      # git the tracked tests use: create with tracking, snapshot behind a
+      # freeze gate, publish review commands. The lint job only compiles
+      # the example; this step keeps the flow itself working. It fails
+      # when the round trip stops early instead of publishing.
+      - name: Wrapper flow example
+        run: cargo run -q -p ext4kit --example wrapper_flow
 
   oci:
     name: OCI integration tests

@@ -5,14 +5,23 @@
 //! The layer is read-only on the image: everything flows through
 //! [`crate::ext4::reader::ImageReader`], never the builder. Names read
 //! from the image are agent-controlled bytes and pass through
-//! [`names::validate_component`] before they become git paths; see the
+//! `names::validate_component` before they become git paths; see the
 //! snapshot plan's threat model.
+//!
+//! [`crate::api`] is the path a wrapper takes. The types that flow
+//! through it — `Mapping` below, `refs::TrackedRefs`, the snapshot and
+//! sync reports — stay fully documented, so the lint below is on for the
+//! whole layer: a report field a wrapper can read is never added
+//! undocumented. What the layer keeps to itself (the scan, the commit
+//! planner, the create driver) is `pub(crate)` and exempt.
+
+#![warn(missing_docs)]
 
 pub mod commit;
-pub mod create;
+pub(crate) mod create;
 pub mod names;
 pub mod refs;
-pub mod scan;
+pub(crate) mod scan;
 pub mod sidecar;
 pub mod snapshot;
 pub mod sync;
@@ -32,7 +41,9 @@ pub fn unix_now() -> u64 {
 /// Whether a mapping's host source is a file or a directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MappingKind {
+    /// The mapping's source is a directory.
     Dir,
+    /// The mapping's source is a single file.
     File,
 }
 
@@ -46,6 +57,8 @@ pub struct Mapping {
     /// The image-side target, e.g. `/opt/src` (the `Addition::target()` of
     /// the create call).
     pub image: String,
+    /// Whether the source is a file or a directory, which decides how the
+    /// snapshot walk enters it.
     pub kind: MappingKind,
     /// The root of the repository containing the host source, normalized,
     /// or `None` when the source is not inside a repository (untracked).

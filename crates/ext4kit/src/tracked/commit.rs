@@ -4,7 +4,7 @@
 //! parent, the eol reference tree and the target ref.
 //!
 //! Content never passes through memory unbounded: regular files stream
-//! from the image reader through the [`crate::host::git::ExactLen`] framing
+//! from the image reader through the `crate::host::git::ExactLen` framing
 //! writer straight into fast-import (raw), into a bounded spool (converting),
 //! or into `git hash-object` (the filter route). Unreadable, oversized or
 //! host-incompatible paths copy their parent-tree entry forward instead
@@ -54,7 +54,7 @@ fn is_high_risk(path: &str) -> bool {
 }
 
 /// Options for the base-commit run.
-pub struct BaseOptions {
+pub(crate) struct BaseOptions {
     pub label: String,
     /// The ref namespace the base ref is written under: the default
     /// `refs/ext4kit`, or what a wrapper chose at create, as recorded in
@@ -72,14 +72,14 @@ pub struct BaseOptions {
 
 /// The per-repo result of a base run.
 #[derive(Debug)]
-pub struct RepoBase {
+pub(crate) struct RepoBase {
     pub root: String,
     pub base_commit: String,
 }
 
 /// Everything `create` needs after the base refs are written.
 #[derive(Debug)]
-pub struct BaseOutcome {
+pub(crate) struct BaseOutcome {
     pub repos: Vec<RepoBase>,
     /// Human-readable notes: incompatible names, nested repositories,
     /// carried-forward paths, high-risk changes.
@@ -94,7 +94,7 @@ pub struct BaseOutcome {
 /// snapshot, and the same rev as `parent` for the base commit. They must
 /// stay separate so a snapshot's eol rules do not drift with the previous
 /// head.
-pub struct CommitRequest {
+pub(crate) struct CommitRequest {
     pub parent: Option<String>,
     pub eol_reference: Option<String>,
     pub reference: String,
@@ -105,7 +105,7 @@ pub struct CommitRequest {
 /// scans carry the per-inode stability fields the publication gate
 /// re-reads before publishing a snapshot. The two durations split the run
 /// at the seam between planning and streaming, for `--verbose`.
-pub struct CommitArtifact {
+pub(crate) struct CommitArtifact {
     pub commit: String,
     pub scans: Vec<MappingScan>,
     /// The structured categories the run's notes recorded, for the report.
@@ -117,7 +117,7 @@ pub struct CommitArtifact {
 }
 
 /// One entry bound for the commit, after ignore filtering.
-pub struct PlannedEntry {
+pub(crate) struct PlannedEntry {
     pub repo_path: String,
     pub kind: EntryKind,
     pub mode: u16,
@@ -162,7 +162,7 @@ impl CommitPlan {
 }
 
 /// One mapping's contribution to the commit.
-pub struct PlannedMapping {
+pub(crate) struct PlannedMapping {
     /// The mapping root resolved and walked; `false` means the mapping is
     /// skipped entirely — no `D`, no `M`, the parent content stays.
     pub emit_delete: bool,
@@ -196,6 +196,7 @@ pub enum NoteKind {
     Oversized,
     /// A file whose length moved while the run read it.
     LengthMismatch,
+    /// Anything the note text reports without its own class.
     #[default]
     Other,
 }
@@ -229,7 +230,9 @@ impl NoteKind {
 /// with. The text note formats both for the terminal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteEntry {
+    /// The repository-relative path the category caught.
     pub path: String,
+    /// The per-path reason, when the run recorded one.
     pub detail: Option<String>,
 }
 
@@ -237,13 +240,14 @@ pub struct NoteEntry {
 /// text note prints.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteCategory {
+    /// What the category caught.
     pub kind: NoteKind,
     /// The text after the count, e.g. `corrupted names are excluded`.
     pub legend: String,
     /// Per-class context folded into the note, such as the first read
     /// error; only the first one is kept.
     pub extra: Option<String>,
-    /// Up to [`NOTE_REPORT_CAP`] entries recorded under this category, in
+    /// Up to `NOTE_REPORT_CAP` entries recorded under this category, in
     /// first-seen order. [`Self::total`] holds the true count.
     pub entries: Vec<NoteEntry>,
     /// How many paths this category caught, including any beyond the
@@ -255,7 +259,10 @@ pub struct NoteCategory {
 /// human-readable notes are rendered separately and stay bounded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NoteSummary {
+    /// One entry per note class that caught at least one path, in
+    /// first-seen order.
     pub categories: Vec<NoteCategory>,
+    /// Paths git ignored, which never entered the commit.
     pub ignored: usize,
     /// Mapping roots that no longer resolved to the mapped kind.
     pub replaced_roots: Vec<String>,
@@ -272,7 +279,7 @@ pub struct NoteSummary {
 /// grow the run's memory without bound — while the class count stays
 /// exact.
 #[derive(Default)]
-pub struct NoteCounters {
+pub(crate) struct NoteCounters {
     ignored: usize,
     /// One collapsed note per class, in first-seen order.
     classes: Vec<PathNote>,
@@ -438,7 +445,7 @@ pub(crate) fn summarize(paths: &[String]) -> String {
 /// The per-run streaming budget, so sparse or crafted files cannot
 /// amplify a run into terabytes of zeros (holes count at full length,
 /// because they become real bytes in the blob).
-pub struct Budget {
+pub(crate) struct Budget {
     remaining: u64,
     largest: Vec<(String, u64)>,
 }
@@ -450,13 +457,12 @@ fn insert_largest(largest: &mut Vec<(String, u64)>, path: &str, size: u64) {
     largest.truncate(5);
 }
 
-/// The run's streaming-budget failure. Defined outside the tracked layer
-/// so the API error vocabulary stays whole when `tracked` is off; this
-/// path is kept for the modules that share it.
-pub use crate::budget::BudgetExceeded;
+/// The run's streaming-budget failure, shared with the error vocabulary.
+use crate::budget::BudgetExceeded;
 
 impl Budget {
-    pub fn new(total: u64) -> Self {
+    /// Starts the budget at `total` bytes.
+    pub(crate) fn new(total: u64) -> Self {
         Self {
             remaining: total,
             largest: Vec::new(),
@@ -497,7 +503,7 @@ impl Budget {
 /// cover, parented on HEAD (no parent in an unborn repository), with the
 /// imported content normalized and ignore-filtered exactly the way every
 /// later snapshot will be.
-pub fn write_base_refs(
+pub(crate) fn write_base_refs(
     image: &Path,
     mappings: &[Mapping],
     options: &BaseOptions,
@@ -1241,7 +1247,7 @@ pub(crate) fn write_planned_commit(
 /// needs is inherently the whole plan's state, so the argument count is
 /// the clearest shape.
 #[allow(clippy::too_many_arguments)]
-pub fn plan_mapping(
+pub(crate) fn plan_mapping(
     scan: &MappingScan,
     mapping: &Mapping,
     parent_tree: &ParentTree,
@@ -1383,7 +1389,7 @@ pub fn plan_mapping(
 }
 
 /// What the walk does after one entry is classified.
-pub enum EntryPlan {
+pub(crate) enum EntryPlan {
     /// The subtree is not walked further (pruned, boundary, excluded).
     Skip,
     /// A directory the walk descends into; its children are queried.
@@ -1397,7 +1403,7 @@ pub enum EntryPlan {
 // The walk's context is the same whole-plan state as plan_mapping's; the
 // argument count is the clearest shape here too.
 #[allow(clippy::too_many_arguments)]
-pub fn plan_entry(
+pub(crate) fn plan_entry(
     entry: &super::scan::ScannedEntry,
     repo_path: &str,
     parent_tree: &ParentTree,
@@ -1555,7 +1561,7 @@ pub fn plan_entry(
 /// the hostile bytes (a NUL, pathspec magic) that must never reach the
 /// check-ignore session — each one kills the process and costs a
 /// respawn, and four abort the base.
-pub fn queryable(entry: &super::scan::ScannedEntry) -> bool {
+pub(crate) fn queryable(entry: &super::scan::ScannedEntry) -> bool {
     matches!(
         entry.verdict.class,
         NameClass::Keep | NameClass::PortabilityWarning
@@ -1564,7 +1570,7 @@ pub fn queryable(entry: &super::scan::ScannedEntry) -> bool {
 
 /// Sends one directory's children to the ignore session as a batch and
 /// stores their answers. Only [`queryable`] children are sent.
-pub fn query_children(
+pub(crate) fn query_children(
     dir: &str,
     children: &HashMap<&str, Vec<usize>>,
     scan: &MappingScan,
@@ -1602,7 +1608,7 @@ pub fn query_children(
 /// A per-file failure: the image could not supply this file, so the
 /// driver carries the path forward and keeps the run going.
 #[derive(Debug)]
-pub struct FileRead(anyhow::Error);
+pub(crate) struct FileRead(anyhow::Error);
 
 impl std::fmt::Display for FileRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1682,7 +1688,7 @@ fn handle_stream_error(
 /// A file grew past the per-blob limit between the walk and the stream, so
 /// nothing was emitted and the driver carries HEAD's version forward.
 #[derive(Debug)]
-pub struct BlobTooLarge;
+pub(crate) struct BlobTooLarge;
 
 impl std::fmt::Display for BlobTooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1708,7 +1714,7 @@ impl std::error::Error for BlobTooLarge {}
 // eol reference tree, the shared budget, the per-blob limit and the note
 // counters; the argument count is the clearest shape.
 #[allow(clippy::too_many_arguments)]
-pub fn stream_file(
+pub(crate) fn stream_file(
     reader: &ImageReader,
     fast_import: &mut FastImport,
     cat_file: &mut CatFileBatch,
@@ -2065,7 +2071,7 @@ fn case_folding() -> bool {
 /// Why one path's filter route failed. Every kind is per-path: the caller
 /// carries the path forward and keeps the run going.
 #[derive(Debug)]
-pub enum FilterRouteFailure {
+pub(crate) enum FilterRouteFailure {
     /// git or the clean filter failed (a missing `git-lfs`, a crashing
     /// driver); grouped per driver by [`group_filter_failures`].
     Filter(anyhow::Error),
@@ -2104,7 +2110,7 @@ impl<W: Write> Write for WatchWrites<W> {
 /// matched the framed length. A per-path failure comes back as the inner
 /// [`FilterRouteFailure`]; the outer error is only [`BudgetExceeded`],
 /// which is terminal for the run.
-pub fn hash_object_route(
+pub(crate) fn hash_object_route(
     reader: &ImageReader,
     repo: &Repo,
     entry: &PlannedEntry,
@@ -2166,7 +2172,7 @@ pub fn hash_object_route(
 }
 
 /// One path whose filter route failed.
-pub struct FilterFailure {
+pub(crate) struct FilterFailure {
     /// What selected the filter route, e.g. `filter=lfs` or `ident`.
     driver: String,
     path: String,
@@ -2176,7 +2182,7 @@ pub struct FilterFailure {
 /// Names what sent a path down the filter route, the grouping key for
 /// failures: the error text itself always names the path (both ours and
 /// git's), so grouping by it would never merge two failures.
-pub fn filter_driver(attrs: Option<&PathAttrs>) -> String {
+pub(crate) fn filter_driver(attrs: Option<&PathAttrs>) -> String {
     let Some(attrs) = attrs else {
         return "unknown attribute".to_owned();
     };
@@ -2194,7 +2200,7 @@ pub fn filter_driver(attrs: Option<&PathAttrs>) -> String {
 /// Groups clean-filter failures into one note per driver, so a missing
 /// `git-lfs` shows up as one line with a count, a few example paths and
 /// the first error, instead of a thousand lines.
-pub fn group_filter_failures(failures: &[FilterFailure]) -> Vec<String> {
+pub(crate) fn group_filter_failures(failures: &[FilterFailure]) -> Vec<String> {
     let mut groups: Vec<(&str, Vec<&FilterFailure>)> = Vec::new();
     for failure in failures {
         match groups

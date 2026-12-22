@@ -30,10 +30,10 @@ pub use attrs::{
 };
 pub use check_ignore::{CheckIgnoreSession, IgnoreAnswer};
 pub use exact_len::ExactLen;
-pub use fast_import::{FastImport, fi_path, fi_path_bytes};
+pub use fast_import::FastImport;
 pub use objects::{CatFileBatch, HashObject};
 pub use repo::{ParentTree, Repo, TreeEntry, discover_repo};
-pub use text::{SPOOL_MEMORY_LIMIT, Spool, TextStat, crlf_to_git, is_binary, reference_has_crlf};
+pub use text::{Spool, TextStat};
 pub use worktree::{IndexEntry, RawChange, StatusEntry, worktree_path};
 
 use anyhow::{Context, Result, anyhow};

@@ -1,8 +1,13 @@
 //! Import of a host-directory tree into an ext4 image, and the git
 //! machinery the tracked-folder layer drives.
+//!
+//! [`HostTree`] is the one type a caller outside the crate names: the
+//! pre-scanned tree a create can be sized from. The git machinery and the
+//! path normalization below it are the tracked layer's plumbing.
 
-pub mod git;
-pub mod path;
+#[cfg(feature = "tracked")]
+pub(crate) mod git;
+pub(crate) mod path;
 mod tree;
 
 pub(crate) use path::canonical_normalized;

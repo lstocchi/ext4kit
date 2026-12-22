@@ -39,10 +39,6 @@ impl<W: Write> ExactLen<W> {
     pub fn mismatch(&self) -> bool {
         self.overflowed || self.padded || self.remaining > 0
     }
-
-    pub fn into_inner(self) -> W {
-        self.inner
-    }
 }
 
 impl<W: Write> Write for ExactLen<W> {

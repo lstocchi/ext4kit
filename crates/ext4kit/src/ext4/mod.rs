@@ -1,5 +1,5 @@
 //! The ext4 filesystem engine: [`Ext4ImageBuilder`] lays out, loads and
-//! changes an image by inode number.  [`format`] holds the on-disk
+//! changes an image by inode number.  [`mod@format`] holds the on-disk
 //! structures it reads and writes.
 
 use std::{

@@ -1,26 +1,30 @@
 //! Classification of directory-entry names read from the image.
 //!
 //! Every name is agent-controlled bytes, so nothing becomes a git path — and
-//! nothing is printed — before it passes through [`validate_component`].
+//! nothing is printed — before it passes through `validate_component`.
 //! The classes mirror the snapshot plan:
 //!
-//! 1. [`NameClass::Corrupted`]: names the kernel cannot produce (empty, `/`,
+//! 1. `NameClass::Corrupted`: names the kernel cannot produce (empty, `/`,
 //!    NUL, `.`, `..`).
-//! 2. [`NameClass::NeverInTree`]: names git's `verify_path` refuses, matched
+//! 2. `NameClass::NeverInTree`: names git's `verify_path` refuses, matched
 //!    the way `core.protectNTFS` / `core.protectHFS` match them
 //!    case-insensitively, ignoring trailing dots and spaces (NTFS) and HFS
 //!    ignorable code points: `.git` and its aliases, `git~1`, and
 //!    `.gitmodules` as a symlink.
-//! 3. [`NameClass::IncompatibleHost`]: names that cannot exist on the host
+//! 3. `NameClass::IncompatibleHost`: names that cannot exist on the host
 //!    OS — not valid UTF-8, control characters, or (on Windows) reserved
 //!    device names, illegal characters, trailing dots and spaces. Excluded
 //!    and reported, never auto-renamed.
-//! 4. [`NameClass::PortabilityWarning`]: on non-Windows hosts, names that
+//! 4. `NameClass::PortabilityWarning`: on non-Windows hosts, names that
 //!    would fall under rule 3 on Windows. Kept in the tree, warned about.
+//!
+//! The classifiers are `pub(crate)`: they are the walk's plumbing. The one
+//! name tool a caller outside the crate needs — escaping a path for
+//! display — is [`escape_display`].
 
 /// How a directory-entry name is treated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NameClass {
+pub(crate) enum NameClass {
     /// The name becomes a git path as-is.
     Keep,
     /// The name becomes a git path but cannot be checked out on Windows.
@@ -35,7 +39,7 @@ pub enum NameClass {
 
 /// The result of classifying one name.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NameVerdict {
+pub(crate) struct NameVerdict {
     pub class: NameClass,
     /// Why the name was not kept, escaped for display; `None` for
     /// [`NameClass::Keep`] and [`NameClass::PortabilityWarning`].
@@ -62,7 +66,7 @@ impl NameVerdict {
 /// `.gitmodules` rule from git's `verify_path`, which refuses a symlink of
 /// that name (an attacker could otherwise redirect the submodule
 /// configuration the host will read).
-pub fn validate_component(name: &[u8], is_symlink: bool) -> NameVerdict {
+pub(crate) fn validate_component(name: &[u8], is_symlink: bool) -> NameVerdict {
     // Rule 1: the kernel cannot produce these.
     if name.is_empty() {
         return NameVerdict::new(NameClass::Corrupted, "an empty name".to_owned());
@@ -131,7 +135,7 @@ pub fn validate_component(name: &[u8], is_symlink: bool) -> NameVerdict {
 
 /// Formats a raw name for display: printable ASCII as-is, everything else
 /// as `\xNN` escapes, so hostile bytes never reach a terminal unescaped.
-pub fn escape_name(name: &[u8]) -> String {
+pub(crate) fn escape_name(name: &[u8]) -> String {
     let mut out = String::new();
     for &byte in name {
         if (0x20..0x7f).contains(&byte) {
@@ -151,9 +155,9 @@ pub use crate::text::escape_display;
 /// Whether `name` is one of git's aliases for `.git`: the NTFS rules
 /// (`.git` case-insensitively with trailing dots and spaces, the `git~1`
 /// short-name form) and the HFS rule (ignorable code points stripped).
-/// Used both by [`validate_component`] and by the walk, which must treat a
+/// Used both by `validate_component` and by the walk, which must treat a
 /// directory holding such an entry as a nested-repository boundary.
-pub fn is_dotgit(name: &[u8]) -> bool {
+pub(crate) fn is_dotgit(name: &[u8]) -> bool {
     // NTFS rules operate on bytes and only need ASCII case folding.
     let folded: Vec<u8> = name.iter().map(|&b| b.to_ascii_lowercase()).collect();
     let tail_all_dots_and_spaces = |tail: &[u8]| tail.iter().all(|&b| b == b'.' || b == b' ');
@@ -229,7 +233,7 @@ fn windows_incompatible(name: &str) -> Option<&'static str> {
 /// are included. The device name is the part before the first dot.
 /// Labels reuse the check: such a name cannot be a loose-ref file on
 /// Windows.
-pub fn is_windows_device_name(name: &str) -> bool {
+pub(crate) fn is_windows_device_name(name: &str) -> bool {
     let base = name.split('.').next().unwrap_or(name);
     let base = base.trim_end_matches(' ');
     let plain = |expected: &str| base.eq_ignore_ascii_case(expected);

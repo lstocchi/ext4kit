@@ -21,6 +21,9 @@ pub struct TextStat {
 }
 
 impl TextStat {
+    /// The one-shot form of feeding the whole content, a test oracle for
+    /// the chunked feeding a run does.
+    #[cfg(test)]
     pub fn gather(content: &[u8]) -> Self {
         let mut stats = Self::default();
         stats.feed(content);
@@ -82,18 +85,24 @@ impl TextStat {
     }
 }
 
+// The one-shot helpers below exist as test oracles: the run streams its
+// content through the incremental forms above, and the tests prove the
+// two agree. Nothing in a run calls them directly.
 /// git's binary heuristic over content.
+#[cfg(test)]
 pub fn is_binary(content: &[u8]) -> bool {
     TextStat::gather(content).is_binary()
 }
 
 /// Whether a reference blob suppresses an auto conversion; the same rule
 /// as [`TextStat::reference_has_crlf`], over content.
+#[cfg(test)]
 pub fn reference_has_crlf(content: &[u8]) -> bool {
     TextStat::gather(content).reference_has_crlf()
 }
 
 /// Strips the CR of every CRLF pair, git's `crlf_to_git` output step.
+#[cfg(test)]
 pub fn crlf_to_git(content: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(content.len());
     let mut previous_cr = false;
@@ -174,10 +183,6 @@ impl Spool {
             Self::Memory(data) => data.len() as u64,
             Self::Temp { len, .. } => *len,
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Streams the spooled content in chunks to `sink`. The temp file is

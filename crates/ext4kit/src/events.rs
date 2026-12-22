@@ -6,6 +6,9 @@
 //! in this module or its callers writes to the terminal: [`Events`] is the
 //! only channel out, and [`Warning`] is the data that flows through it.
 
+// Re-exported by `crate::api`, so every item and field must be documented.
+#![warn(missing_docs)]
+
 use std::{fmt, path::PathBuf, sync::Arc};
 
 /// Where a create or snapshot run is, for a caller that shows progress.
@@ -20,7 +23,12 @@ pub enum Phase {
     /// Fetching and applying a base image (engine or registry).
     Pulling,
     /// Importing host content; `done` of `total` units are complete.
-    Importing { done: u64, total: u64 },
+    Importing {
+        /// The units already imported.
+        done: u64,
+        /// The units the run counted before it started.
+        total: u64,
+    },
     /// Streaming image content into a snapshot commit.
     Streaming,
     /// Writing refs and the sidecar.
@@ -54,85 +62,171 @@ pub enum Warning {
     /// for the create to continue untracked
     /// (`TrackingOptions::allow_untracked`). The image exists;
     /// `CreateReport::tracking` is `None`.
-    TrackingUnavailable { image: PathBuf, reason: String },
+    TrackingUnavailable {
+        /// The image that was written without tracking.
+        image: PathBuf,
+        /// Why the tracking step failed.
+        reason: String,
+    },
     /// A stale snapshot report could not be removed while retiring the old
     /// tracking state. The report is derived data, so this never fails the
     /// create.
-    StaleReportNotRemoved { path: PathBuf, reason: String },
+    StaleReportNotRemoved {
+        /// The report file that could not be removed.
+        path: PathBuf,
+        /// Why the removal failed.
+        reason: String,
+    },
     /// An explicit size is below the base image's own estimate. The image
     /// is still built at the requested size.
     SizeBelowEstimate {
+        /// The size the caller asked for.
         requested_mib: u64,
+        /// The size the base image needs by its own estimate.
         estimate_mib: u64,
     },
     /// A base ref this run created could not be removed after tracking
     /// failed, so a retry has to delete it.
-    PartialRefCleanup { repo: String, reason: String },
+    PartialRefCleanup {
+        /// The repository holding the ref.
+        repo: String,
+        /// Why the removal failed.
+        reason: String,
+    },
     /// The create failed after it began writing the image (while importing,
     /// writing or tracking) and the image could not be removed, so it was
     /// left on disk.
-    ImageNotRemoved { image: PathBuf, reason: String },
+    ImageNotRemoved {
+        /// The partial image left at the output path.
+        image: PathBuf,
+        /// Why it could not be removed.
+        reason: String,
+    },
     /// The output's sidecar records a different image's UUID, so its refs
     /// are not this image's and are left alone.
     ForeignSidecar {
+        /// The image whose sidecar is foreign.
         image: PathBuf,
+        /// The UUID the sidecar records.
         recorded: String,
+        /// The UUID the image holds.
         found: String,
     },
     /// Git is not on `PATH`, so this image is not tracked.
-    GitNotOnPath { image: PathBuf },
+    GitNotOnPath {
+        /// The image created without tracking.
+        image: PathBuf,
+    },
     /// Two `--add` targets overlap in the image, so this image is not
     /// tracked.
-    OverlappingTargets { image: PathBuf },
+    OverlappingTargets {
+        /// The image created without tracking.
+        image: PathBuf,
+    },
     /// Two tracked host sources overlap inside one repository, so this
     /// image is not tracked.
-    OverlappingHostPaths { image: PathBuf },
+    OverlappingHostPaths {
+        /// The image created without tracking.
+        image: PathBuf,
+    },
     /// A host source is not inside any git repository, so its mapping is
     /// not tracked.
-    MappingNotInRepository { source: PathBuf },
+    MappingNotInRepository {
+        /// The host source that is outside every repository.
+        source: PathBuf,
+    },
     /// A host source could not be placed under the repository git found
     /// (a drive alias spells the paths differently), so its mapping is not
     /// tracked.
     MappingOutsideRepository {
+        /// The host source that could not be placed.
         source: PathBuf,
+        /// The repository root git reported.
         repository: PathBuf,
     },
     /// The repository had uncommitted changes at create; they are part of
     /// the baseline and block `cherry-pick` until committed or stashed.
-    DirtyAtCreate { repo: String },
+    DirtyAtCreate {
+        /// The repository that was dirty.
+        repo: String,
+    },
     /// `git status` failed (for example, a required clean filter such as
     /// git-lfs is missing), so whether the repository had uncommitted
     /// changes is unknown; the baseline is recorded as dirty.
-    DirtyCheckFailed { repo: String, reason: String },
+    DirtyCheckFailed {
+        /// The repository whose dirty check failed.
+        repo: String,
+        /// Why the dirty check failed.
+        reason: String,
+    },
     /// A well-known build artifact directory is neither ignored nor
     /// tracked, so it will appear in every snapshot diff.
-    ArtifactDirectoryNotIgnored { repo: String, directory: String },
+    ArtifactDirectoryNotIgnored {
+        /// The repository holding the directory.
+        repo: String,
+        /// The directory's name, e.g. `target`.
+        directory: String,
+    },
     /// The final snapshot published a crash-recovered image without a
     /// freeze guarantee.
-    FinalSnapshotWithoutFreeze { image: PathBuf },
+    FinalSnapshotWithoutFreeze {
+        /// The old image whose final snapshot published unrecovered.
+        image: PathBuf,
+    },
     /// The final snapshot could not publish in every repository; the
     /// re-create continued only because unsnapshotted changes were
     /// discarded.
-    FinalSnapshotFailed { image: PathBuf, reason: String },
+    FinalSnapshotFailed {
+        /// The old image whose final snapshot partially failed.
+        image: PathBuf,
+        /// What the failing repositories reported.
+        reason: String,
+    },
     /// No final snapshot could be taken at all; the re-create continued
     /// only because unsnapshotted changes were discarded.
-    FinalSnapshotNotTaken { image: PathBuf, reason: String },
+    FinalSnapshotNotTaken {
+        /// The old image that could not be snapshotted.
+        image: PathBuf,
+        /// Why the snapshot did not run.
+        reason: String,
+    },
     /// Unsnapshotted changes in the old image are being discarded.
-    DiscardingUnsnapshotted { image: PathBuf },
+    DiscardingUnsnapshotted {
+        /// The old image whose changes are discarded.
+        image: PathBuf,
+    },
     /// A repository recorded in the sidecar no longer exists, so its
     /// previous refs cannot be moved.
-    RepositoryMissing { root: String, label: String },
+    RepositoryMissing {
+        /// The repository's recorded root.
+        root: String,
+        /// The label whose chain cannot be retired.
+        label: String,
+    },
     /// Git is not on `PATH`, so the old label's refs were left in place
     /// instead of moved under `previous/`. `chain` is the full chain
     /// prefix, e.g. `refs/ext4kit/out/`.
-    RefsLeftInPlace { image: PathBuf, chain: String },
+    RefsLeftInPlace {
+        /// The old image whose refs were left in place.
+        image: PathBuf,
+        /// The full chain prefix, e.g. `refs/ext4kit/out/`.
+        chain: String,
+    },
     // --- core ---
     /// The output file could not be marked sparse, so it was written
     /// dense: correct, but slower and larger on disk.
-    SparseFallback { path: PathBuf, reason: String },
+    SparseFallback {
+        /// The file written dense.
+        path: PathBuf,
+        /// Why it could not be marked sparse.
+        reason: String,
+    },
     /// A file's extended attribute was skipped because its name or value
     /// cannot be represented in the image.
-    UnsupportedXattr { name: String },
+    UnsupportedXattr {
+        /// The xattr's name.
+        name: String,
+    },
 }
 
 /// Renders a warning for a person.

@@ -14,6 +14,10 @@
 //! depth is capped, and directory walks are capped at the inode's own block
 //! count. Malformed structures are errors, never panics.
 
+// [`ImageState`] is re-exported by `crate::api` as the state a wrapper
+// branches on, so the reader's public items stay fully documented.
+#![warn(missing_docs)]
+
 use super::extent::{EXT_INIT_MAX_LEN, ExtentTree, extent_len, verify_extent_header};
 use super::file::file_size;
 use super::open::{EXPECTED_COMPAT, EXPECTED_INCOMPAT, validate_geometry, validate_layout};
@@ -58,19 +62,25 @@ const INODE_CACHE_BLOCKS: usize = 16;
 /// jbd2 writers wake.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageState {
+    /// The image is mounted, or a journaled image was not cleanly
+    /// unmounted (`needs_recovery`).
     pub mounted: bool,
+    /// The image carries a jbd2 journal.
     pub has_journal: bool,
     /// `true` on a journal-less image. On a journaled one it means the
     /// journal superblock reports `s_start == 0`: no unreplayed
     /// transactions. It proves consistency, not frozenness.
     pub journal_empty: bool,
+    /// `EXT2_ERROR_FS` is set: the kernel stopped on an inconsistency and
+    /// asks for `e2fsck` before the image is used again.
     pub errors_flagged: bool,
+    /// Superblock warnings that did not stop the read, human-readable.
     pub warnings: Vec<String>,
 }
 
 /// Formats a filesystem UUID as 32 lower-case hex digits, the compact form
 /// a guest and the tracking sidecar both use.
-pub fn uuid_hex(uuid: &[u8; 16]) -> String {
+pub(crate) fn uuid_hex(uuid: &[u8; 16]) -> String {
     uuid.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -606,7 +616,8 @@ impl ImageReader {
     /// failing the listing (the tracked layer classifies it).
     ///
     /// Every block of an indexed directory is scanned, like
-    /// [`Ext4ImageBuilder::directory_entries`]: dx root and node blocks
+    /// [`Ext4ImageBuilder::directory_entries`](crate::ext4::Ext4ImageBuilder::directory_entries):
+    /// dx root and node blocks
     /// parse as ordinary blocks whose only live records are `.` and `..`.
     pub fn directory_entries_raw(&self, dir: u32) -> anyhow::Result<Vec<(Vec<u8>, u32)>> {
         let inode = self.read_inode(dir)?;
