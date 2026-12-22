@@ -46,8 +46,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
-      # The git-backed unit tests skip silently without git; CI must fail
-      # instead of reporting a green run that tested nothing.
+      # The git-backed tests (unit and tests/tracked.rs) skip without git;
+      # CI must fail instead of reporting a green run that tested nothing.
       EXT4KIT_REQUIRE_GIT: "1"
     steps:
       - uses: actions/checkout@v5
@@ -61,8 +61,13 @@ jobs:
           echo "EXT4KIT_REQUIRE_E2FSPROGS=1" >> "$GITHUB_ENV"
       - name: Unit tests
         run: cargo test --lib --bins
+      # Every suite under tests/ (cli, edit, open, tracked, ...), so a new
+      # one runs without editing this file. oci.rs is all #[ignore] here
+      # and runs in the oci job.
       - name: Integration tests
-        run: cargo test -p ext4kit-cli --test cli
+        run: cargo test --test '*'
+      - name: Doc tests
+        run: cargo test --doc
 
   oci:
     name: OCI integration tests
