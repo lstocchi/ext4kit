@@ -140,7 +140,9 @@ those made by `mke2fs`, are rejected. The image size is fixed. See
 
 ## Design constraints and limitations
 
-- Image creation runs on Windows; Linux tools are only optional verification.
+- Image creation runs on Windows (the primary target), Linux and macOS on
+  Apple Silicon; Intel Macs are not supported. Linux tools are only optional
+  verification.
 - Layout is modeled on `e2fsprogs` and written directly using ext4 structures.
 - The implementation uses 32-bit block addresses and 32-byte group descriptors.
 - Every image of at least 8 MiB carries a jbd2 journal (v2 superblock,

@@ -66,7 +66,8 @@ cargo run -p ext4kit-cli -- create --from docker.io/library/alpine:latest `
 To require a local Docker or Podman image, use the `docker-daemon:` or
 `containers-storage:` transport respectively. Local resolution honours
 `DOCKER_HOST` / `CONTAINER_HOST` and otherwise tries the default Unix sockets
-or Windows named pipes:
+(on macOS also the Podman machine sockets under `$TMPDIR`, the default
+connection's machine first) or Windows named pipes:
 
 ```powershell
 cargo run -p ext4kit-cli -- create --from docker-daemon:alpine:latest output.img
@@ -204,10 +205,11 @@ cargo test -p ext4kit-cli --test oci -- --ignored  # --from tests (Docker Hub an
 ```
 
 The end-to-end tests in `crates/ext4kit-cli/tests/` run the CLI and check
-every image with `e2fsck` and `debugfs`. They find e2fsprogs on Linux, or
-through WSL on Windows, and skip those checks with a note when it is missing.
-CI (`.github/workflows/ci.yml`) runs the tests on Linux and Windows, and runs
-the `--from` tests on Linux.
+every image with `e2fsck` and `debugfs`. They find e2fsprogs on Linux and
+macOS (Homebrew's, with its `sbin` on `PATH`), or through WSL on Windows, and
+skip those checks with a note when it is missing. CI
+(`.github/workflows/ci.yml`) runs the tests on Linux, Windows and macOS, and
+runs the `--from` tests on Linux.
 
 ## Documentation
 
