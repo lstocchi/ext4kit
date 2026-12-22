@@ -47,9 +47,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Windows is the primary target; Linux also runs every image through
-        # e2fsck, which the Windows runners lack.
-        os: [ubuntu-latest, windows-latest]
+        # Windows is the primary target; Linux and macOS (Apple Silicon, the
+        # only Macs supported) also run every image through e2fsck, which the
+        # Windows runners lack. macOS also compiles the macOS-only code (the
+        # Podman machine sockets) that the Linux lint job never sees.
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     env:
       # The git-backed tests (unit and tests/tracked.rs) skip without git;
@@ -64,6 +66,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y e2fsprogs
+          echo "EXT4KIT_REQUIRE_E2FSPROGS=1" >> "$GITHUB_ENV"
+      # Homebrew's e2fsprogs is keg-only, so its sbin is not on PATH. The
+      # loop-mount fixtures skip themselves here: only Linux mounts ext4.
+      - name: Install e2fsprogs
+        if: runner.os == 'macOS'
+        run: |
+          brew install e2fsprogs
+          echo "$(brew --prefix e2fsprogs)/sbin" >> "$GITHUB_PATH"
           echo "EXT4KIT_REQUIRE_E2FSPROGS=1" >> "$GITHUB_ENV"
       - name: Unit tests
         run: cargo test --lib --bins

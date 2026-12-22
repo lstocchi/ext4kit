@@ -71,7 +71,7 @@ checks it on the same machine.
    sudo apt-get install -y build-essential pkg-config libssl-dev git e2fsprogs
    # Fedora
    sudo dnf install -y gcc pkgconf-pkg-config openssl-devel git e2fsprogs
-   # macOS (Homebrew); e2fsprogs is keg-only, so put its sbin on PATH
+   # macOS on Apple Silicon (Homebrew); e2fsprogs is keg-only, so put its sbin on PATH
    xcode-select --install
    brew install e2fsprogs
    export PATH="$(brew --prefix e2fsprogs)/sbin:$PATH"
