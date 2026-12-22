@@ -234,7 +234,9 @@ fn reader_agrees_with_dumpe2fs_on_an_mke2fs_journal() {
     // mkfs.ext4 writes a journaled filesystem with modern defaults ext4kit's
     // fixed format does not carry (checksums, resize inodes, orphan file);
     // ask mke2fs for the reader's own feature set so only the journal
-    // differs from an ext4kit image.
+    // differs from an ext4kit image. The block size is explicit because
+    // the stock mke2fs.conf (Homebrew's, for one) gives a filesystem this
+    // small 1 KiB blocks; Debian and Fedora patch that to 4 KiB.
     let target = tools.target(&image);
     let output = common::run_tool(
         tools,
@@ -242,6 +244,8 @@ fn reader_agrees_with_dumpe2fs_on_an_mke2fs_journal() {
         &[
             "-q",
             "-F",
+            "-b",
+            "4096",
             "-O",
             "^metadata_csum,^64bit,^flex_bg,^resize_inode,^orphan_file",
             &target,
@@ -309,7 +313,7 @@ fn reader_matches_the_journal_state_machine_of_a_mounted_filesystem() {
          mkdir -p /mnt/ext4kit-jsb\n\
          rm -f /tmp/ext4kit-jsb.img\n\
          dd if=/dev/zero of=/tmp/ext4kit-jsb.img bs=1M count=64 status=none\n\
-         ${{BIN}}mkfs.ext4 -q -F -O \
+         ${{BIN}}mkfs.ext4 -q -F -b 4096 -O \
          ^metadata_csum,^64bit,^flex_bg,^resize_inode,^orphan_file \
          /tmp/ext4kit-jsb.img\n\
          mount -o loop /tmp/ext4kit-jsb.img /mnt/ext4kit-jsb\n\
@@ -553,7 +557,14 @@ fn unix_metadata_and_symlinks_are_preserved() {
     fs::write(&script, "#!/bin/sh\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).unwrap();
     // 59 bytes is the longest inline target; 60 and longer use a data block.
-    for len in [1, 59, 60, 4095] {
+    // The longest target a host can hold is PATH_MAX - 1: 4095 on Linux,
+    // 1023 on macOS and the BSDs, where a longer one fails to create.
+    const LONGEST: usize = if cfg!(target_os = "linux") {
+        4095
+    } else {
+        1023
+    };
+    for len in [1, 59, 60, LONGEST] {
         symlink("t".repeat(len), src.join(format!("link-{len}"))).unwrap();
     }
     let out = tmp.path().join("out.img");
@@ -566,7 +577,7 @@ fn unix_metadata_and_symlinks_are_preserved() {
         let stat = image.stat(&format!("/src/link-{len}"));
         assert!(stat.contains("Fast link dest"), "{stat}");
     }
-    for len in [60, 4095] {
+    for len in [60, LONGEST] {
         let stat = image.stat(&format!("/src/link-{len}"));
         assert!(stat.contains("Type: symlink"), "{stat}");
         assert!(stat.contains("EXTENTS:"), "{stat}");

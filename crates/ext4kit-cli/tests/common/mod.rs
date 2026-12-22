@@ -254,7 +254,9 @@ pub fn run_tool(tools: &E2fsprogs, program: &str, args: &[&str]) -> std::process
 /// (GitHub Actions) run the fixtures too. A native machine with neither
 /// returns `None` with a note, so `cargo test` stays green for developers
 /// without passwordless sudo, unless `EXT4KIT_REQUIRE_E2FSPROGS` is set, in
-/// which case the missing root access fails the test instead.
+/// which case the missing root access fails the test instead. A native
+/// host that is not Linux (macOS with Homebrew e2fsprogs) always returns
+/// `None`: e2fsprogs runs there, but only a Linux kernel loop-mounts ext4.
 pub fn root_shell(tools: &E2fsprogs, script: &str) -> Option<std::process::Output> {
     let script = script.replace("${BIN}", &tools.bin_prefix());
     let mut command = match tools {
@@ -262,6 +264,10 @@ pub fn root_shell(tools: &E2fsprogs, script: &str) -> Option<std::process::Outpu
             let mut command = Command::new("wsl");
             command.args(["-d", distro, "-u", "root", "-e", "sh", "-c"]);
             command
+        }
+        E2fsprogs::Native { .. } if !cfg!(target_os = "linux") => {
+            eprintln!("note: not a Linux kernel; skipping loop-mount fixtures");
+            return None;
         }
         E2fsprogs::Native { .. } => {
             let succeeds = |program: &str, args: &[&str]| {
