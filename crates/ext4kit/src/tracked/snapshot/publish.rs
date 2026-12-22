@@ -335,6 +335,7 @@ pub(crate) fn snapshot_repo(
     };
     let base_options = BaseOptions {
         label: settings.label.to_owned(),
+        ref_namespace: settings.refs.namespace.clone(),
         include_ignored: settings.include_ignored,
         max_blob_bytes: options.max_blob_bytes,
         max_total_bytes: options.max_total_bytes,
@@ -561,6 +562,7 @@ pub(crate) fn plan_repo(
         .is_none();
     let base_options = BaseOptions {
         label: settings.label.to_owned(),
+        ref_namespace: settings.refs.namespace.clone(),
         include_ignored: settings.include_ignored,
         max_blob_bytes,
         max_total_bytes: u64::MAX,
@@ -733,6 +735,7 @@ mod tests {
         };
         let base_options = BaseOptions {
             label: "out".to_owned(),
+            ref_namespace: crate::tracked::refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             max_blob_bytes: 1 << 20,
             max_total_bytes: 1 << 20,
@@ -1257,6 +1260,7 @@ mod tests {
         };
         let base_options = BaseOptions {
             label: "out".to_owned(),
+            ref_namespace: crate::tracked::refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             max_blob_bytes: 1 << 20,
             max_total_bytes: 1 << 20,
@@ -1335,6 +1339,7 @@ mod tests {
         };
         let base_options = BaseOptions {
             label: "out".to_owned(),
+            ref_namespace: crate::tracked::refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             max_blob_bytes: 1 << 20,
             max_total_bytes: 1 << 20,

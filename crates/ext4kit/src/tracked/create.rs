@@ -48,6 +48,9 @@ pub struct TrackingFlags {
     /// existing sidecar keep working.
     pub track: bool,
     pub label: Option<String>,
+    /// The ref prefix the image's refs live under; `None` uses
+    /// [`crate::tracked::refs::DEFAULT_NAMESPACE`].
+    pub ref_namespace: Option<String>,
     pub include_ignored: bool,
     pub replace_mounted: bool,
     /// Discard the old image's unsnapshotted changes instead of refusing to
@@ -60,6 +63,9 @@ pub struct TrackingFlags {
 #[derive(Debug)]
 pub struct TrackingPrepared {
     label: String,
+    /// The ref prefix this image's refs live under, resolved and
+    /// sanitized; recorded in the sidecar for the snapshot and rebase.
+    ref_namespace: String,
     include_ignored: bool,
     /// Every `--add` mapping; untracked ones carry `repo: None`.
     mappings: Vec<Mapping>,
@@ -71,6 +77,11 @@ impl TrackingPrepared {
     /// The tracking label the image will use.
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// The ref prefix this image's refs live under.
+    pub fn ref_namespace(&self) -> &str {
+        &self.ref_namespace
     }
 
     /// Whether files git ignores are part of the baseline.
@@ -289,34 +300,44 @@ pub(crate) fn prepare_tracking(
         });
     }
 
-    // Step 4: the label. An explicit --label is validated — the user
-    // chose it — while the default is derived by transformation, so an
-    // image named "My Repo.img" or "con.img" never fails a create over
-    // its own file name. Refs the old sidecar owns are moved away by the
-    // retirement below, so they do not collide — but only in the
-    // repositories that sidecar actually tracked, and never when the
-    // sidecar is foreign: in any other case a same-named ref belongs to a
-    // different image and must collide.
+    // Step 4: the label and the namespace. An explicit --label is
+    // validated — the user chose it — while the default is derived by
+    // transformation, so an image named "My Repo.img" or "con.img" never
+    // fails a create over its own file name. A namespace a wrapper chose
+    // is validated like a label, before any image is written. Refs the
+    // old sidecar owns are moved away by the retirement below, so they do
+    // not collide — but only in the repositories that sidecar actually
+    // tracked, and never when the sidecar is foreign: in any other case a
+    // same-named ref belongs to a different image and must collide.
     let label = match flags.label.as_deref() {
         Some(label) => sidecar::sanitize_label(label)?,
         None => sidecar::derived_label(&default_label(output)),
+    };
+    let ref_namespace = match flags.ref_namespace.as_deref() {
+        Some(namespace) => refs::sanitize_namespace(namespace)?,
+        None => refs::DEFAULT_NAMESPACE.to_owned(),
     };
     for repo in &repos {
         let handle = Repo::at(&repo.root);
         // A foreign sidecar owns no refs, so it exempts nothing: a
         // same-named ref then belongs to a different image and collides.
+        // Nor does an old image under another namespace: retirement moves
+        // its refs within its own namespace, so a ref under the new one
+        // belongs to someone else and must be refused here, before the old
+        // image is retired and overwritten.
         let owned_by_old_sidecar = old_tracking
             .as_ref()
             .filter(|old| !old.foreign)
             .is_some_and(|old| {
                 old.sidecar.label == label
+                    && old.sidecar.ref_namespace == ref_namespace
                     && old
                         .sidecar
                         .repos
                         .iter()
                         .any(|record| same_repository(&record.root, &repo.root))
             });
-        if refs::label_in_use(&handle, &label)? && !owned_by_old_sidecar {
+        if refs::label_in_use(&handle, &ref_namespace, &label)? && !owned_by_old_sidecar {
             return Err(Error::TrackingRefused(format!(
                 "label {label} is in use in {}; choose another label",
                 handle.root.display()
@@ -327,6 +348,7 @@ pub(crate) fn prepare_tracking(
     Ok((
         Some(TrackingPrepared {
             label,
+            ref_namespace,
             include_ignored: flags.include_ignored,
             mappings,
             repos,
@@ -789,7 +811,12 @@ fn move_label_refs_to_previous(
             continue;
         }
         let repo = Repo::at(&record.root);
-        previous.extend(refs::move_to_previous(&repo, &sidecar.label, timestamp)?);
+        previous.extend(refs::move_to_previous(
+            &repo,
+            &sidecar.ref_namespace,
+            &sidecar.label,
+            timestamp,
+        )?);
     }
     Ok(previous)
 }
@@ -797,7 +824,7 @@ fn move_label_refs_to_previous(
 fn warn_refs_left_in_place(output: &Path, sidecar: &Sidecar, reporter: &mut Reporter) {
     reporter.warn(Warning::RefsLeftInPlace {
         image: output.to_path_buf(),
-        chain: refs::TrackedRefs::for_label(&sidecar.label).chain,
+        chain: refs::TrackedRefs::in_namespace(&sidecar.ref_namespace, &sidecar.label).chain,
     });
 }
 
@@ -866,6 +893,8 @@ fn remove_created_base_refs(
 pub struct FinishedTracking {
     pub sidecar_path: PathBuf,
     pub label: String,
+    /// The ref prefix this image's refs live under.
+    pub ref_namespace: String,
     pub repos: Vec<FinishedRepo>,
     /// Human-readable notes the baseline recorded.
     pub notes: Vec<String>,
@@ -899,6 +928,7 @@ pub(crate) fn finish_tracking(
     let started = Instant::now();
     let options = BaseOptions {
         label: prepared.label.clone(),
+        ref_namespace: prepared.ref_namespace.clone(),
         include_ignored: prepared.include_ignored,
         // The image is the only source of the bytes, so it bounds them:
         // a sparse or crafted file cannot make the run stream more than
@@ -955,6 +985,7 @@ pub(crate) fn finish_tracking(
         created_unix: options.unix_time,
         image_uuid: sidecar::uuid_hex(&uuid),
         label: prepared.label.clone(),
+        ref_namespace: prepared.ref_namespace.clone(),
         include_ignored: prepared.include_ignored,
         mappings: prepared.mappings.clone(),
         repos: records,
@@ -965,7 +996,7 @@ pub(crate) fn finish_tracking(
         // repository gets only its own pair: update-ref transactions are
         // atomic, and one that names the same ref twice, or another
         // repository's SHA, fails as a whole and deletes nothing.
-        let reference = refs::base_ref(&prepared.label);
+        let reference = refs::base_ref(&prepared.ref_namespace, &prepared.label);
         let leftover_refs = remove_created_base_refs(&outcome.repos, &reference, reporter);
         return Err(Error::TrackingFailed {
             leftover_refs,
@@ -976,6 +1007,7 @@ pub(crate) fn finish_tracking(
     Ok(FinishedTracking {
         sidecar_path: Sidecar::path_for(output),
         label: prepared.label.clone(),
+        ref_namespace: prepared.ref_namespace.clone(),
         repos: finished_repos,
         notes: outcome.notes,
         elapsed: baseline_elapsed,
@@ -1008,6 +1040,7 @@ mod tests {
             created_unix: 0,
             image_uuid: sidecar::uuid_hex(image_uuid),
             label: label.to_owned(),
+            ref_namespace: refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             mappings: Vec::new(),
             repos: Vec::new(),
@@ -1052,14 +1085,11 @@ mod tests {
     }
 
     fn refs(repo: &Repo) -> String {
+        let prefix = refs::namespace_prefix(refs::DEFAULT_NAMESPACE);
         let output = std::process::Command::new("git")
             .arg("-C")
             .arg(&repo.root)
-            .args([
-                "for-each-ref",
-                "--format=%(refname)",
-                &refs::namespace_prefix(),
-            ])
+            .args(["for-each-ref", "--format=%(refname)", &prefix])
             .output()
             .unwrap();
         String::from_utf8(output.stdout).unwrap()
@@ -1224,6 +1254,7 @@ mod tests {
         };
         let options = BaseOptions {
             label: "out".to_owned(),
+            ref_namespace: refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             max_blob_bytes: 1 << 20,
             max_total_bytes: 16 << 20,
@@ -1236,6 +1267,7 @@ mod tests {
             created_unix: 0,
             image_uuid: sidecar::uuid_hex(&uuid),
             label: "out".to_owned(),
+            ref_namespace: refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             mappings: vec![mapping],
             repos: vec![RepoRecord {
@@ -1315,7 +1347,7 @@ mod tests {
             .unwrap();
         assert!(shown.status.success());
         assert_eq!(shown.stdout, b"changed\n");
-        assert!(!refs::label_in_use(&repo, "out").unwrap());
+        assert!(!refs::label_in_use(&repo, refs::DEFAULT_NAMESPACE, "out").unwrap());
     }
 
     /// The sidecar of an image whose repository still exists but which maps
@@ -1422,7 +1454,7 @@ mod tests {
         assert!(!error.contains("e2fsck"), "{error}");
         // Failing safe: the sidecar and every ref are exactly as they were.
         assert!(Sidecar::path_for(&output).exists());
-        assert!(refs::label_in_use(&repo, "out").unwrap());
+        assert!(refs::label_in_use(&repo, refs::DEFAULT_NAMESPACE, "out").unwrap());
         assert!(!refs(&repo).contains("previous/"), "{}", refs(&repo));
     }
 
@@ -1450,7 +1482,7 @@ mod tests {
         )
         .unwrap();
         assert!(!Sidecar::path_for(&output).exists());
-        assert!(!refs::label_in_use(&repo, "out").unwrap());
+        assert!(!refs::label_in_use(&repo, refs::DEFAULT_NAMESPACE, "out").unwrap());
         assert!(refs(&repo).contains("refs/ext4kit/out/previous/"));
     }
 

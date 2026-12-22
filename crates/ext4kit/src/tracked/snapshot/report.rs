@@ -252,6 +252,7 @@ mod tests {
             created_unix: 0,
             image_uuid: "00".to_owned(),
             label: "out".to_owned(),
+            ref_namespace: crate::tracked::refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             mappings: Vec::new(),
             repos: vec![crate::tracked::sidecar::RepoRecord {

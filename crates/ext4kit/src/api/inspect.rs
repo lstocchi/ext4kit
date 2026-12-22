@@ -10,11 +10,7 @@
 use crate::error::Error;
 use crate::ext4::reader::{ImageReader, ImageState};
 #[cfg(feature = "tracked")]
-use crate::tracked::{
-    Mapping,
-    refs::{DEFAULT_NAMESPACE, TrackedRefs},
-    sidecar::Sidecar,
-};
+use crate::tracked::{Mapping, refs::TrackedRefs, sidecar::Sidecar};
 use std::path::Path;
 #[cfg(feature = "tracked")]
 use std::path::PathBuf;
@@ -70,11 +66,11 @@ pub fn tracking_info(image: &Path) -> Result<Option<TrackingInfo>, Error> {
         Err(Error::NotFound(_)) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let refs = TrackedRefs::for_label(&sidecar.label);
+    let refs = TrackedRefs::in_namespace(&sidecar.ref_namespace, &sidecar.label);
     Ok(Some(TrackingInfo {
         label: sidecar.label,
         include_ignored: sidecar.include_ignored,
-        ref_namespace: DEFAULT_NAMESPACE.to_owned(),
+        ref_namespace: sidecar.ref_namespace.clone(),
         image_uuid: sidecar.image_uuid,
         sidecar_path: Sidecar::path_for(image),
         mappings: sidecar.mappings,
@@ -109,6 +105,7 @@ mod tests {
             created_unix: 0,
             image_uuid: crate::ext4::reader::uuid_hex(&reader.fs_uuid()),
             label: label.to_owned(),
+            ref_namespace: crate::tracked::refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: true,
             mappings: vec![Mapping {
                 host: "C:/src".to_owned(),

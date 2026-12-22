@@ -134,6 +134,15 @@ the rest of the old image. See
 [Tracked folders and snapshots](docs/tracked-folders.md) for the full
 rules, the publication gates and recovery.
 
+The refs live under a *namespace*, `refs/ext4kit` by default. A wrapper
+embedding the library can choose its own with
+[`TrackingOptions::ref_namespace`](crates/ext4kit/src/api/create.rs), and
+the choice is recorded in the sidecar, so every later snapshot, rebase and
+`tracking_info` follows it. The CLI always uses the default. A chosen
+namespace must be `refs/` plus ref-safe components — it is lower-cased —
+and must not equal or nest under git's own ref families or `refs/ext4kit`;
+anything else is refused before the image is written.
+
 ### Editing an image
 
 `ext4kit edit` changes an image that `create` wrote, one coreutils-style
