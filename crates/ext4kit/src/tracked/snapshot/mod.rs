@@ -451,7 +451,7 @@ pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotRepor
     if let Some(events) = &options.events {
         events.phase(Phase::Streaming);
     }
-    let refs = TrackedRefs::for_label(&prelude.sidecar.label);
+    let refs = TrackedRefs::in_namespace(&prelude.sidecar.ref_namespace, &prelude.sidecar.label);
 
     let mut repos = Vec::new();
     // One budget for the whole run, so a multi-repository snapshot stays
@@ -535,7 +535,7 @@ pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotRepor
 pub fn plan_snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotPlan, Error> {
     let started = Instant::now();
     let prelude = prelude(image, options)?;
-    let refs = TrackedRefs::for_label(&prelude.sidecar.label);
+    let refs = TrackedRefs::in_namespace(&prelude.sidecar.ref_namespace, &prelude.sidecar.label);
     let max_blob_bytes = options.max_blob_bytes.unwrap_or(DEFAULT_MAX_BLOB_BYTES);
 
     let mut repos = Vec::new();
@@ -862,6 +862,7 @@ mod tests {
     fn track(image: &Path, mappings: &[Mapping], label: &str) -> Sidecar {
         let options = BaseOptions {
             label: label.to_owned(),
+            ref_namespace: crate::tracked::refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             max_blob_bytes: 1 << 20,
             max_total_bytes: 1 << 20,
@@ -883,6 +884,7 @@ mod tests {
             created_unix: 0,
             image_uuid: sidecar::uuid_hex(&reader.fs_uuid()),
             label: label.to_owned(),
+            ref_namespace: crate::tracked::refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             mappings: mappings.to_vec(),
             repos: records,

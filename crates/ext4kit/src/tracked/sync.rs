@@ -425,7 +425,7 @@ pub fn rebase(image: &Path, options: &RebaseOptions) -> Result<RebaseReport, Err
     }
 
     reporter.phase(Phase::Publishing);
-    let refs = TrackedRefs::for_label(&options.label);
+    let refs = TrackedRefs::in_namespace(&sidecar.ref_namespace, &options.label);
     let timestamp = options.unix_time.unwrap_or_else(unix_now);
     let mut repos = Vec::with_capacity(options.targets.len());
     let mut any_rebased = false;
@@ -1326,6 +1326,7 @@ mod tests {
             created_unix: 0,
             image_uuid: "0".repeat(32),
             label: "out".to_owned(),
+            ref_namespace: crate::tracked::refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             mappings: Vec::new(),
             repos: vec![super::super::sidecar::RepoRecord {

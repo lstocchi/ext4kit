@@ -56,6 +56,10 @@ fn is_high_risk(path: &str) -> bool {
 /// Options for the base-commit run.
 pub struct BaseOptions {
     pub label: String,
+    /// The ref namespace the base ref is written under: the default
+    /// `refs/ext4kit`, or what a wrapper chose at create, as recorded in
+    /// the sidecar.
+    pub ref_namespace: String,
     pub include_ignored: bool,
     /// Per-blob limit; a larger file is reported and left out (HEAD's
     /// version is kept where present).
@@ -489,7 +493,7 @@ impl Budget {
     }
 }
 
-/// Writes `refs/ext4kit/<label>/base` in every repository the mappings
+/// Writes `<namespace>/<label>/base` in every repository the mappings
 /// cover, parented on HEAD (no parent in an unborn repository), with the
 /// imported content normalized and ignore-filtered exactly the way every
 /// later snapshot will be.
@@ -528,7 +532,7 @@ pub fn write_base_refs(
     }
 
     let mut bases = Vec::new();
-    let reference = refs::base_ref(&options.label);
+    let reference = refs::base_ref(&options.ref_namespace, &options.label);
     // Refs this run created, with the SHA it wrote: cleanup deletes only
     // an exact match, so it can never remove a ref that moved.
     let mut started: Vec<(String, String)> = Vec::new();
@@ -536,7 +540,7 @@ pub fn write_base_refs(
         let repo = Repo::at(root.as_str());
         // The label may be taken by a ref this run did not create — any
         // case/head/base variant, since the loose-ref backend folds case.
-        match refs::label_in_use(&repo, &options.label) {
+        match refs::label_in_use(&repo, &options.ref_namespace, &options.label) {
             Ok(false) => {}
             Ok(true) => {
                 return Err(rollback(
@@ -557,6 +561,7 @@ pub fn write_base_refs(
             &repo,
             &repo_mappings,
             options,
+            &reference,
             &mut budget,
             &mut notes,
         ) {
@@ -621,12 +626,13 @@ pub(crate) fn mapping_targets(mappings: &[&Mapping]) -> String {
         .join(", ")
 }
 
-/// One repository's base commit.
+/// One repository's base commit, written to `reference`.
 fn write_repo_base(
     reader: &ImageReader,
     repo: &Repo,
     mappings: &[&Mapping],
     options: &BaseOptions,
+    reference: &str,
     budget: &mut Budget,
     notes: &mut Vec<String>,
 ) -> Result<CommitArtifact> {
@@ -634,7 +640,7 @@ fn write_repo_base(
     let request = CommitRequest {
         parent: parent.clone(),
         eol_reference: parent,
-        reference: refs::base_ref(&options.label),
+        reference: reference.to_owned(),
         message: format!("base of {} ({})", options.label, mapping_targets(mappings)),
     };
     write_repo_commit(reader, repo, mappings, options, &request, budget, notes)
@@ -2276,6 +2282,7 @@ mod tests {
         let mut ignore = CheckIgnoreSession::new(&repo.root).unwrap();
         let options = BaseOptions {
             label: "out".to_owned(),
+            ref_namespace: refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             max_blob_bytes: 1024 * 1024,
             max_total_bytes: 1024 * 1024,
@@ -2624,6 +2631,7 @@ mod tests {
         };
         let options = BaseOptions {
             label: "out".to_owned(),
+            ref_namespace: refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             max_blob_bytes: 1024 * 1024,
             max_total_bytes: 1024 * 1024,
@@ -2675,6 +2683,7 @@ mod tests {
         };
         let options = BaseOptions {
             label: "out".to_owned(),
+            ref_namespace: refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             max_blob_bytes: 1024 * 1024,
             max_total_bytes: 1024 * 1024,
@@ -2741,6 +2750,7 @@ mod tests {
         };
         let options = BaseOptions {
             label: "out".to_owned(),
+            ref_namespace: refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             max_blob_bytes: 1024 * 1024,
             max_total_bytes: 1024 * 1024,
@@ -2783,6 +2793,7 @@ mod tests {
     fn options_for(label: &str) -> BaseOptions {
         BaseOptions {
             label: label.to_owned(),
+            ref_namespace: refs::DEFAULT_NAMESPACE.to_owned(),
             include_ignored: false,
             max_blob_bytes: 1024 * 1024,
             max_total_bytes: 1024 * 1024,
