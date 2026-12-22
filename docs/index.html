@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mastering ext4kit</title>
+  <meta name="description" content="A hands-on guide to building, checking and editing ext4 images with ext4kit">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/docsify@4.13.1/lib/themes/vue.css">
+  <style>
+    /* The guide's tables hold long commands; let them scroll instead of overflowing. */
+    .markdown-section table { display: block; overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <div id="app">Loading…</div>
+  <script>
+    // GitHub Pages serves this folder from https://<owner>.github.io/ext4kit/,
+    // and every path below is relative, so the same page works from a fork
+    // or from `python -m http.server -d docs`.
+    window.$docsify = {
+      name: 'ext4kit',
+      repo: 'https://github.com/redhat-developer/ext4kit',
+      homepage: 'mastering-ext4kit.md',
+      subMaxLevel: 3,
+      auto2top: true,
+      search: { depth: 3, placeholder: 'Search the guide' },
+      tabs: { persist: true, sync: true, theme: 'classic' },
+    };
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/docsify@4.13.1/lib/docsify.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/docsify@4.13.1/lib/plugins/search.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/docsify-tabs@1.6.3/dist/docsify-tabs.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/docsify-copy-code@2.1.1/dist/docsify-copy-code.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-bash.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-powershell.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-rust.min.js"></script>
+</body>
+</html>
