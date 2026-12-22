@@ -317,7 +317,9 @@ bash scripts/verify-image.sh $LAB/owned.img 'ls -l /home' 'stat /home/dev/app/ma
 #### **Linux / macOS**
 
 On a Unix host, ext4kit keeps the host UID and GID, so without `--chown` the
-files belong to you (`id -u`).
+files belong to you (`id -u`). The group is the file's own group, which is not
+always `id -g`: on macOS a new file takes the group of its directory, so files
+under `/tmp` are group `0` (`wheel`).
 
 ```bash
 mkdir -p "$LAB/app"
