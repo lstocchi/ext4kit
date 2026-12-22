@@ -96,9 +96,25 @@ impl Fixture {
 
 fn fixture(files: &[(&str, &str)]) -> Fixture {
     let directory = tempfile::tempdir().expect("a fresh temp directory");
-    let repo = directory.path().join("repo");
+    let repo = long_path(directory.path()).join("repo");
     init_repo_at(&repo, files, "init");
     Fixture { directory, repo }
+}
+
+/// `path` as the library records it: canonical, so a Windows 8.3 alias
+/// in `TEMP` (`C:/Users/RUNNER~1/...` on CI runners) becomes the long
+/// name git reports, without the `\\?\` prefix `canonicalize` adds.
+fn long_path(path: &Path) -> PathBuf {
+    let canonical = fs::canonicalize(path).expect("the temp directory exists");
+    #[cfg(windows)]
+    if let Some(rest) = canonical
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+    {
+        return PathBuf::from(rest);
+    }
+    canonical
 }
 
 /// A committed repository at `path`, with the same pinned host config as
@@ -633,6 +649,7 @@ fn re_creating_publishes_a_final_snapshot() {
 
     // Re-creating takes the final snapshot before moving the refs away, so
     // no override is needed.
+    commit_another_file(&fixture.repo);
     let output = create_tracked(&fixture.repo, &[], &image);
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -707,6 +724,16 @@ fn re_creating_publishes_a_final_snapshot() {
     assert_eq!(previous.lines().count(), 3, "{previous}");
 }
 
+/// Moves HEAD to a new commit, so a re-create's base differs from the old
+/// one. Without it, two creates of the same tree within one second write
+/// byte-identical base commits, and "a new base was written" cannot be
+/// told apart from "the old base was kept".
+fn commit_another_file(repo: &Path) {
+    fs::write(repo.join("another.txt"), "another\n").unwrap();
+    git_ok(repo, &["add", "another.txt"]);
+    git_ok(repo, &["commit", "--quiet", "-m", "another"]);
+}
+
 #[test]
 fn mounted_old_images_are_refused_until_replaced() {
     if !git_ready() {
@@ -735,6 +762,7 @@ fn mounted_old_images_are_refused_until_replaced() {
     assert_eq!(file_hash(&image), image_hash);
     assert_eq!(base_sha(&fixture.repo, "out"), old_base);
 
+    commit_another_file(&fixture.repo);
     // --replace-mounted alone now proceeds: RECOVER with an empty journal
     // is the crash marker of a VM the user asserts is dead, so the final
     // snapshot publishes and the refs retire. The warning says the run
@@ -813,6 +841,7 @@ fn a_crashed_image_with_a_dirty_journal_is_refused_until_discarded() {
 
     // Both overrides together discard the unreplayable journal and
     // re-create.
+    commit_another_file(&fixture.repo);
     let output = create_tracked(
         &fixture.repo,
         &["--replace-mounted", "--discard-unsnapshotted"],
@@ -1345,6 +1374,17 @@ fn failing_clean_filters_carry_forward_instead_of_aborting() {
     ]);
     git_ok(&fixture.repo, &["config", "filter.upper.clean", "false"]);
     git_ok(&fixture.repo, &["config", "filter.upper.required", "true"]);
+    // A stat change makes `git status` re-clean the file, which a broken
+    // required filter turns into a fatal error, as it does with a missing
+    // git-lfs. Without it the outcome depends on timing: a file committed
+    // within the index's own second is racily clean and re-cleaned, an
+    // older one is not.
+    fs::File::options()
+        .write(true)
+        .open(fixture.repo.join("data.dat"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+        .unwrap();
 
     let image = fixture.image("out.img");
     let output = create_tracked(&fixture.repo, &[], &image);
@@ -1364,6 +1404,13 @@ fn failing_clean_filters_carry_forward_instead_of_aborting() {
     for path in ["data.dat", "more.dat", "sub/deep.dat"] {
         assert!(notes[0].contains(path), "{path}: {stderr}");
     }
+    // The same broken filter fails the create-time dirty check: unknown
+    // is warned about and recorded as dirty, never fatal.
+    assert!(
+        stderr.contains("cannot tell whether") && stderr.contains("clean filter 'upper' failed"),
+        "{stderr}"
+    );
+    assert_eq!(sidecar(&image)["repos"][0]["dirty_at_create"], true);
     // The base keeps the parent's data.dat (carried forward) and every
     // other path: identical to HEAD.
     let base = base_sha(&fixture.repo, "out");
@@ -2430,7 +2477,7 @@ fn a_sha256_repository_snapshots_end_to_end() {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
-    let repo = directory.path().join("repo");
+    let repo = long_path(directory.path()).join("repo");
     fs::create_dir_all(&repo).unwrap();
     // SHA-256 repositories need a git that knows the object format; older
     // releases skip the test rather than fail on their missing feature.

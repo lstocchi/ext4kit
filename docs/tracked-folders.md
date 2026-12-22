@@ -334,7 +334,11 @@ Treat the image as untrusted: an agent controls every name and byte in it.
   fixed reference tree `HEAD` at create time, not against the image, so
   editing `.gitattributes` inside the image cannot change how the current
   run converts its own files. Clean filters themselves are commands from
-  the host repository's git config: the checkout is trusted code.
+  the host repository's git config: the checkout is trusted code. A clean
+  filter that fails (a missing git-lfs, a crashing driver) carries its
+  paths forward from `HEAD` with one grouped note. When the same failure
+  breaks create's `git status`, the repository is recorded as dirty with
+  a warning, and the create keeps its tracking.
 - **Availability.** Per-blob and per-run byte limits, bounded note lists
   with exact counts, and a read-only walk that is refused before it starts
   on a live image. The reader validates every on-disk index and caps walk

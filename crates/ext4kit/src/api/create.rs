@@ -1756,6 +1756,72 @@ mod tests {
         );
     }
 
+    /// Re-creating a default-namespace image under another namespace
+    /// retires the old chain where the old sidecar put it, and starts the
+    /// new chain in the new namespace: refs never move between namespaces.
+    #[cfg(feature = "tracked")]
+    #[test]
+    fn a_recreate_in_another_namespace_retires_in_the_old_one() {
+        let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let output_directory = tempfile::tempdir().unwrap();
+        let output = output_directory.path().join("out.img");
+        create(&output, &options_for(repository.path(), "/opt", false)).unwrap();
+        change_a_txt(&output, repository.path());
+        let report = crate::api::snapshot(&output, &Default::default()).unwrap();
+        let crate::api::RepoOutcome::Published(head) = &report.repos[0].outcome else {
+            panic!("the change publishes: {:?}", report.repos[0].outcome);
+        };
+        assert_eq!(report.repos[0].refs.head, "refs/ext4kit/out/head");
+
+        let recreated = create(
+            &output,
+            &options_in_namespace(repository.path(), "refs/sluice"),
+        )
+        .unwrap();
+
+        let retired = recreated.retired.expect("the old image was tracked");
+        assert!(
+            retired
+                .previous
+                .iter()
+                .all(|(name, _)| name.starts_with("refs/ext4kit/out/previous/")),
+            "{:?}",
+            retired.previous
+        );
+        assert!(
+            retired
+                .previous
+                .iter()
+                .any(|(name, sha)| name.ends_with("/head") && sha == head),
+            "the published head is kept under previous/: {:?}",
+            retired.previous
+        );
+        let kept = refs_with_prefix(&repo, "refs/ext4kit/out/previous/");
+        assert_eq!(kept.len(), retired.previous.len(), "{kept:?}");
+        assert_eq!(
+            repo.rev_parse_optional("refs/ext4kit/out/base").unwrap(),
+            None
+        );
+        assert_eq!(
+            repo.rev_parse_optional("refs/ext4kit/out/head").unwrap(),
+            None
+        );
+
+        let new_base = &recreated.tracking.expect("the create is tracked").repos[0];
+        assert_eq!(new_base.refs.base, "refs/sluice/out/base");
+        assert_eq!(
+            repo.rev_parse_optional("refs/sluice/out/base").unwrap(),
+            Some(new_base.base_commit.clone())
+        );
+        assert!(
+            refs_with_prefix(&repo, "refs/sluice/out/previous/").is_empty(),
+            "nothing was retired into the new namespace"
+        );
+        assert_eq!(Sidecar::load(&output).unwrap().ref_namespace, "refs/sluice");
+    }
+
     /// An exact target is recorded as the image path it landed at, so a
     /// snapshot walks the tree the import actually wrote. The old
     /// basename-appending behaviour recorded a path that did not exist.

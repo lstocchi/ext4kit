@@ -1217,6 +1217,10 @@ mod tests {
             Warning::DirtyAtCreate {
                 repo: "C:/src".to_owned(),
             },
+            Warning::DirtyCheckFailed {
+                repo: "C:/src".to_owned(),
+                reason: "clean filter 'lfs' failed".to_owned(),
+            },
             Warning::ArtifactDirectoryNotIgnored {
                 repo: "C:/src".to_owned(),
                 directory: "node_modules".to_owned(),

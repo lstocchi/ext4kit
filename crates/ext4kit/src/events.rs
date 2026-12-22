@@ -100,6 +100,10 @@ pub enum Warning {
     /// The repository had uncommitted changes at create; they are part of
     /// the baseline and block `cherry-pick` until committed or stashed.
     DirtyAtCreate { repo: String },
+    /// `git status` failed (for example, a required clean filter such as
+    /// git-lfs is missing), so whether the repository had uncommitted
+    /// changes is unknown; the baseline is recorded as dirty.
+    DirtyCheckFailed { repo: String, reason: String },
     /// A well-known build artifact directory is neither ignored nor
     /// tracked, so it will appear in every snapshot diff.
     ArtifactDirectoryNotIgnored { repo: String, directory: String },
@@ -210,6 +214,12 @@ impl fmt::Display for Warning {
                  refuses to overwrite local changes, and agent edits to files that \
                  are untracked now need `git apply`. Commit first for the smoothest \
                  review."
+            ),
+            Self::DirtyCheckFailed { repo, reason } => write!(
+                formatter,
+                "warning: cannot tell whether {repo} has uncommitted changes, so the \
+                 baseline is recorded as dirty. Commit or stash any changes before \
+                 applying a snapshot. git status failed: {reason}"
             ),
             Self::ArtifactDirectoryNotIgnored { directory, .. } => write!(
                 formatter,
