@@ -4,6 +4,12 @@ description = "Command-line interface for ext4kit"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["ext4", "filesystem", "disk-image", "oci", "cli"]
+categories = ["command-line-utilities", "filesystem"]
 
 [[bin]]
 name = "ext4kit"
@@ -12,7 +18,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-ext4kit = { path = "../ext4kit" }
+# crates.io needs the version; the path keeps workspace builds on the local
+# crate. Bump it together with the workspace version.
+ext4kit = { path = "../ext4kit", version = "0.1.0" }
 
 [dev-dependencies]
 serde_json.workspace = true

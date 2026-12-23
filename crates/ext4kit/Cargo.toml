@@ -4,6 +4,13 @@ description = "Build and edit ext4 filesystem images without Linux, and track th
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/ext4kit"
+readme = "../../README.md"
+keywords = ["ext4", "filesystem", "disk-image", "oci", "vm"]
+categories = ["filesystem", "virtualization"]
 
 [features]
 default = ["oci", "tracked"]

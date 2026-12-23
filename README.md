@@ -15,7 +15,30 @@ in-process. See [Using ext4kit as a library](docs/library.md).
 
 The formatter supports files, directories, symlinks, special nodes, extents, POSIX metadata, xattrs, POSIX ACLs, host-directory traversal, streaming OCI image import, and tracked folders: a git baseline per repository plus snapshots of the image's state that can be reviewed with `git diff` and applied with `git cherry-pick`.
 
+## Installation
+
+Download the archive for your platform from the
+[GitHub releases](https://github.com/redhat-developer/ext4kit/releases) and
+put `ext4kit` (`ext4kit.exe` on Windows) on your `PATH`. Builds are published
+for Windows x86_64, Linux x86_64 and aarch64 (glibc 2.35 or newer, with
+OpenSSL 3), and macOS on Apple Silicon. Each release has a `SHA256SUMS` file
+for checking the downloads. The binaries are not code-signed yet, so Windows
+SmartScreen and macOS Gatekeeper warn on first run. On macOS, run
+`xattr -d com.apple.quarantine ext4kit` to clear the warning.
+
+Or build it from crates.io with the Rust toolchain:
+
+```sh
+cargo install ext4kit-cli    # installs the `ext4kit` binary
+```
+
+To embed the library instead, add the `ext4kit` crate; see
+[Using ext4kit as a library](docs/library.md).
+
 ## Quick start
+
+The examples below run from a checkout with `cargo run -p ext4kit-cli --`;
+with an installed binary, use `ext4kit` in its place.
 
 ```powershell
 cargo run -p ext4kit-cli -- create --add C:\path\to\source:/etc output.img
@@ -219,3 +242,8 @@ runs the `--from` tests on Linux.
 - [Editing images](docs/editing.md)
 - [Tracked folders and snapshots](docs/tracked-folders.md)
 - [Roadmap and intended workflows](docs/roadmap.md)
+- [Changelog](CHANGELOG.md)
+
+## License
+
+ext4kit is licensed under the [Apache License, Version 2.0](LICENSE).

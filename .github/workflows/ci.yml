@@ -35,6 +35,10 @@ jobs:
       - run: cargo clippy -p ext4kit --all-targets --no-default-features --features oci
       - run: cargo clippy -p ext4kit --all-targets --no-default-features --features tracked
       - run: bash scripts/check-library-silence.sh
+      # What the release workflow publishes: both crates packaged and the
+      # CLI built against the packaged library, so missing metadata or a
+      # file left out of the package fails here, not at release time.
+      - run: cargo package --workspace --locked
       # The wrapper lands on the `api` page; a broken intra-doc link or an
       # ambiguous `[`create`]` there is a broken doc site, so it fails the
       # build like any other warning.
