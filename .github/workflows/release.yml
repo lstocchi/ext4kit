@@ -1,0 +1,173 @@
+name: Release
+
+# Pushing a tag vX.Y.Z builds the CLI for every supported platform, creates
+# the GitHub release with those archives, then publishes both crates to
+# crates.io. The tag must match the workspace version and CHANGELOG.md must
+# have a section for it, so a mistyped tag fails before anything is public.
+#
+# Running it by hand (workflow_dispatch) is a dry run: it builds and packages
+# the binaries as workflow artifacts and runs `cargo publish --dry-run`, but
+# checks no tag and creates no release, so nothing public changes.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: check tag and changelog
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      # The archive name prefix: the tag for a release, and a name that
+      # cannot be mistaken for one in a dry run.
+      label: ${{ steps.version.outputs.label }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install --profile minimal --no-self-update
+      - id: version
+        name: Workspace version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "ext4kit-cli") | .version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            echo "label=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            echo "label=v$version-dryrun" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Tag matches the workspace version
+        if: github.event_name == 'push'
+        run: |
+          version=${{ steps.version.outputs.version }}
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match workspace version $version"
+            exit 1
+          fi
+      - name: CHANGELOG.md has a section for this version
+        run: |
+          grep -q "^## \[${{ steps.version.outputs.version }}\]" CHANGELOG.md \
+            || { echo "::error::CHANGELOG.md has no '## [${{ steps.version.outputs.version }}]' section"; exit 1; }
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: check
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Linux builds run on the oldest supported Ubuntu so the binaries
+          # link against glibc 2.35 and run on most current distros. They
+          # also link the system OpenSSL 3 (native-tls via oci-distribution).
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          # Apple Silicon only, like CI.
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install --profile minimal --no-self-update
+      # Every runner builds natively, so the host target is the one named in
+      # the matrix; fail loudly if a runner image ever changes architecture.
+      - name: Host target matches the matrix
+        shell: bash
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          [ "$host" = "${{ matrix.target }}" ] \
+            || { echo "::error::runner host is $host, expected ${{ matrix.target }}"; exit 1; }
+      - name: Build
+        run: cargo build --release --locked -p ext4kit-cli
+      - name: Package
+        shell: bash
+        run: |
+          name="ext4kit-${{ needs.check.outputs.label }}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp README.md LICENSE CHANGELOG.md "dist/$name/"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp target/release/ext4kit.exe "dist/$name/"
+            (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
+          else
+            cp target/release/ext4kit "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          fi
+          rm -rf "dist/$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  github-release:
+    name: GitHub release
+    needs: [check, build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      # The release notes are the CHANGELOG.md section for this version:
+      # everything after its heading up to the next version heading.
+      - name: Release notes
+        run: |
+          awk -v v="${{ needs.check.outputs.version }}" '
+            $0 ~ "^## \\[" v "\\]" { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          cat notes.md
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --verify-tag \
+            --title "ext4kit ${{ needs.check.outputs.version }}" \
+            --notes-file notes.md
+
+  crates-io:
+    name: publish to crates.io
+    needs: github-release
+    runs-on: ubuntu-latest
+    # Maintainers can add required reviewers to this environment in the
+    # repository settings to gate the irreversible step.
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install --profile minimal --no-self-update
+      # --workspace publishes in dependency order: the library first, then
+      # the CLI that depends on it.
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --workspace --locked
+
+  # The dry-run counterpart of the crates-io job: packages both crates,
+  # builds the CLI against the packaged library and runs crates.io's
+  # manifest checks, without a token and without uploading.
+  crates-io-dry-run:
+    name: crates.io dry run
+    needs: check
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install --profile minimal --no-self-update
+      - run: cargo publish --workspace --locked --dry-run

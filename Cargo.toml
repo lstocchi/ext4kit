@@ -9,6 +9,9 @@ edition = "2024"
 # `cargo` refuse an older compiler with a clear message instead of failing
 # on a syntax or std detail halfway through the build.
 rust-version = "1.100.0"
+license = "Apache-2.0"
+repository = "https://github.com/redhat-developer/ext4kit"
+homepage = "https://redhat-developer.github.io/ext4kit/"
 
 [workspace.dependencies]
 anyhow = "1.0.104"

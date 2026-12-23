@@ -206,6 +206,33 @@ trees. The `/verify-image` skill in `.claude/skills/` walks through this.
   (`lib/ext2fs/`, `misc/mke2fs.c`). When in doubt, match what `mke2fs`
   writes.
 
+## Releasing
+
+`.github/workflows/release.yml` runs on a pushed `vX.Y.Z` tag. It builds the
+CLI for Windows x86_64, Linux x86_64/aarch64 and macOS aarch64, creates the
+GitHub release with those archives and a `SHA256SUMS`, then runs
+`cargo publish --workspace` (the library first, then the CLI) with the
+`CARGO_REGISTRY_TOKEN` secret. To cut a release:
+
+1. Bump `version` in `[workspace.package]` **and** the `version` on the
+   `ext4kit` dependency in `crates/ext4kit-cli/Cargo.toml`; crates.io needs
+   both to agree.
+2. Move the `[Unreleased]` entries in `CHANGELOG.md` under a
+   `## [X.Y.Z] - date` heading. Its body becomes the release notes, and the
+   workflow fails without it.
+3. Merge to `main`.
+4. Optionally run the Release workflow by hand on `main` (Actions → Release
+   → Run workflow, or `gh workflow run release.yml --ref main`). That is a
+   dry run: it builds the archives as workflow artifacts and runs
+   `cargo publish --workspace --dry-run`, with no tag, release or upload.
+   GitHub only offers the manual trigger for workflows on the default
+   branch.
+5. Tag the merged commit `vX.Y.Z` and push the tag. The workflow refuses a
+   tag that does not match the workspace version.
+
+The CI lint job runs `cargo package --workspace`, so missing package metadata
+fails on the PR rather than at release time.
+
 ## Conventions
 
 - Rust 2024 edition. Errors use `anyhow` (`bail!`, `anyhow!`, `?`); library
