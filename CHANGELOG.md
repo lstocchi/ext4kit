@@ -29,6 +29,7 @@ The first release: the `ext4kit` library and the `ext4kit` command-line tool
 - Tracked folders: `create --track` records a git baseline per repository,
   and `ext4kit snapshot` turns the image's state into commits that can be
   reviewed with `git diff` and applied with `git cherry-pick`.
+- `ext4kit --version` prints the release the binary was built from.
 - The library's `api` module, which wrappers embed to create and snapshot
   images in-process. The `oci` and `tracked` features can be turned off.
 

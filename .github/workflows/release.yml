@@ -102,25 +102,35 @@ jobs:
             tar -C dist -czf "dist/$name.tar.gz" "$name"
           fi
           rm -rf "dist/$name"
-      - uses: actions/upload-artifact@v4
+      # Upload the archive itself rather than a zip around it, so a dry-run
+      # download is the same single archive the release attaches. The
+      # artifact takes the archive's file name.
+      - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.target }}
           path: dist/*
+          archive: false
           if-no-files-found: error
 
   github-release:
     name: GitHub release
     needs: [check, build]
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
+      # A dry run runs this job too, up to creating the release, so the
+      # download layout, checksums and notes are tested before a tag.
+      - name: One archive per build target
+        run: |
+          find dist
+          count=$(find dist -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | wc -l)
+          [ "$count" -eq 4 ] \
+            || { echo "::error::expected 4 archives directly in dist/, found $count"; exit 1; }
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
       # The release notes are the CHANGELOG.md section for this version:
@@ -134,6 +144,7 @@ jobs:
           ' CHANGELOG.md > notes.md
           cat notes.md
       - name: Create release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
