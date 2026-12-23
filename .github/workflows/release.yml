@@ -119,10 +119,13 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v5
+      # download-artifact extracts any artifact it detects as a zip, which
+      # would unpack the Windows archive; keep every archive as uploaded.
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
+          skip-decompress: true
       # A dry run runs this job too, up to creating the release, so the
       # download layout, checksums and notes are tested before a tag.
       - name: One archive per build target
