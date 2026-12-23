@@ -20,7 +20,11 @@ use std::{
 };
 
 #[derive(Debug, Parser)]
-#[command(name = "ext4kit", about = "Create and edit ext4 images without Linux")]
+#[command(
+    name = "ext4kit",
+    version,
+    about = "Create and edit ext4 images without Linux"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

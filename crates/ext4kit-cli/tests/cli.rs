@@ -8,6 +8,18 @@ use common::{Image, arg, create, e2fsprogs_tools, ext4kit};
 use std::{fs, path::Path};
 use tempfile::TempDir;
 
+/// `--version` prints the crate version, so a downloaded release binary can
+/// be matched to its release and its changelog entry.
+#[test]
+fn version_flag_prints_the_crate_version() {
+    let output = ext4kit(&["--version"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        format!("ext4kit {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
 /// A small tree with nested directories, empty and non-empty files and a
 /// maximum-length name.
 fn sample_tree(root: &Path) {
